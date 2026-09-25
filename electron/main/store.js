@@ -40,16 +40,185 @@ try {
   }
 } catch { /* keep default */ }
 
+// ---------------------------------------------------------------------------
+// Tauri 双模：Rust 单一写入者 + Node 只读镜像（INV-1 ~ INV-4）
+//
+// Rust 启动时读 BM_RUST_DOMAINS 决定接管哪些域，并把**同一个值**连同解析后的
+// 清单（BM_RUST_DOMAINS_OWNED）通过 Command::env() 传给侧车。
+// 因此这里与 Rust 的判定天然同源，不可能出现「Rust 接管了但 Node 还在写」。
+//
+// 铁律：
+//   1. saveXxx() 只在「__BM_HOST__ 可用 且 域已接管」时走 RPC；
+//   2. Rust 回 owned:false（未接管）→ 静默回退 fs；
+//   3. RPC 抛错 → 向上抛（由 safeHandle 捕获成 {error}），绝不再写 fs；
+//   4. 任何情况下不得两边都写。
+// ---------------------------------------------------------------------------
+const ALL_KINDS = ['bookmarks', 'categories', 'settings']
+
+function parseOwnedSpec(spec) {
+  const s = String(spec == null ? '' : spec).trim().toLowerCase()
+  if (!s || s === 'none' || s === 'off' || s === 'false' || s === '0') return []
+  if (s === 'all' || s === '*') return ALL_KINDS.slice()
+  return s.split(',').map((x) => x.trim()).filter((x) => ALL_KINDS.includes(x))
+}
+
+// Rust 解析后的清单一优先；缺失时（手动跑侧车 / 单测）退回自行解析原始开关值。
+const OWNED_KINDS = new Set(
+  process.env.BM_RUST_DOMAINS_OWNED !== undefined
+    ? String(process.env.BM_RUST_DOMAINS_OWNED || '')
+        .split(',')
+        .map((x) => x.trim())
+        .filter((x) => ALL_KINDS.includes(x))
+    : parseOwnedSpec(process.env.BM_RUST_DOMAINS)
+)
+
+/** 宿主反向 RPC 是否可用（Electron 路径恒为 false → 行为逐字不变） */
+function hostAvailable() {
+  return typeof globalThis.__BM_HOST__ === 'function'
+}
+
+/** 该域是否已由 Rust 接管写盘权 */
+export function isDomainOwnedByRust(kind) {
+  return OWNED_KINDS.has(kind)
+}
+
+/** 已接管域清单（诊断用） */
+export function getRustOwnedDomains() {
+  return [...OWNED_KINDS]
+}
+
+/**
+ * 请求 Rust 写盘。
+ * @returns {Promise<boolean>} true=Rust 已写入；false=Rust 未接管该域，调用方应回退 fs
+ */
+async function hostWrite(kind, data) {
+  const r = await globalThis.__BM_HOST__('store.write', { kind, data })
+  if (r && r.owned === true) {
+    if (r.ok !== true) throw new Error('Rust 写入失败: ' + kind)
+    return true
+  }
+  return false
+}
+
+// ---- 域级事务锁 ----
+//
+// saveXxx() 改成 async 后，「loadXxx() → mutate → await saveXxx()」这个读-改-写序列里
+// 出现了一个 yield 点：并发的 IPC handler 会各自基于同一份**旧快照**做全量覆盖写，
+// 后写的覆盖先写的 → 静默丢更新。改动之前 saveXxx 是同步的，整段在同一个 tick 内
+// 原子完成，不存在这个窗口。
+//
+// 这里用「按域串行的 Promise 链」把整段读-改-写重新变回临界区。
+// 注：锁不可重入 —— 同一域的临界区内不得再 await 本域的另一个事务
+// （fire-and-forget 的富化回调除外，它们不 await，只会排队等待，不会死锁）。
+const DOMAIN_ORDER = ['bookmarks', 'categories', 'settings']
+
+/** 极简异步互斥量（Promise 链实现，不引入依赖） */
+class AsyncMutex {
+  constructor() {
+    this.tail = Promise.resolve()
+  }
+
+  /** 取得锁；返回 release 函数，调用方必须用 try/finally 保证释放 */
+  async lock() {
+    const prev = this.tail
+    let release = () => {}
+    const gate = new Promise((resolve) => { release = resolve })
+    // 前一个事务失败也要放行后一个，故两个回调都返回 gate
+    this.tail = prev.then(() => gate, () => gate)
+    await prev.catch(() => {})
+    return release
+  }
+}
+
+const DOMAIN_MUTEXES = new Map(DOMAIN_ORDER.map((k) => [k, new AsyncMutex()]))
+
+/**
+ * 域事务锁的「开发/验收旁路开关」变量名。
+ *
+ * 这是一个**会关掉全部写事务锁**的开关（一旦生效，B1 的并发丢更新会原样复现），
+ * 因此命名必须与生产语义区隔（BM_DEV_*），且生效时必须打 stderr 告警 ——
+ * 静默失效比没有开关危险得多。
+ */
+const ENV_TX_LOCK_BYPASS = 'BM_DEV_DISABLE_TX_LOCK'
+let txLockBypassWarned = false
+
+/** 是否旁路事务锁（仅验收用；生产环境不应设置该变量） */
+function txLockBypassed() {
+  if (process.env[ENV_TX_LOCK_BYPASS] !== '1') return false
+  if (!txLockBypassWarned) {
+    txLockBypassWarned = true
+    console.error(
+      `[store][WARN] ${ENV_TX_LOCK_BYPASS}=1 —— 域事务锁已旁路，并发写会丢更新！` +
+      '该开关仅用于验收复现，切勿在生产环境设置。'
+    )
+  }
+  return true
+}
+
+/**
+ * 在域事务锁内执行 task —— 凡「读全量 → 改 → 写全量」的代码段都必须包在这里。
+ *
+ * @param {string|string[]} kinds 涉及的域；多域时按 DOMAIN_ORDER 固定顺序加锁，避免死锁
+ * @param {() => (Promise<any>|any)} task 临界区
+ * @returns {Promise<any>} task 的返回值
+ */
+export async function withDomainTx(kinds, task) {
+  const ordered = [...new Set(
+    (Array.isArray(kinds) ? kinds : [kinds]).filter((k) => DOMAIN_MUTEXES.has(k))
+  )].sort((a, b) => DOMAIN_ORDER.indexOf(a) - DOMAIN_ORDER.indexOf(b))
+  const releases = []
+  try {
+    // 旁路开关仅用于验收：关掉锁以复现「修复前」的丢更新
+    // （scripts/verify-phase2.mjs 场景 C 会从 20/20 掉到 2/20），
+    // 证明该回归用例确实有效。生效时会打 stderr 告警，不会静默失效。
+    if (!txLockBypassed()) {
+      for (const kind of ordered) releases.push(await DOMAIN_MUTEXES.get(kind).lock())
+    }
+    return await task()
+  } finally {
+    // 逆序释放
+    for (let i = releases.length - 1; i >= 0; i--) releases[i]()
+  }
+}
+
+/**
+ * 双模 JSON 写：
+ *   - Tauri 且域已接管且目标文件正是该域文件 → 请求 Rust 写
+ *   - 否则（Electron / 未接管 / 目标文件不是域文件，如默认目录下的 settings 指针）→ fs 写
+ */
+async function writeJsonDual(kind, filePath, data) {
+  if (hostAvailable() && OWNED_KINDS.has(kind) && filePath === FILES[kind]) {
+    // owned:false 时 Rust 未接管 → 静默回退 fs，不构成双写
+    if (await hostWrite(kind, data)) return
+  }
+  writeJSON(filePath, data)
+}
+
+/**
+ * 把当前数据目录同步给 Rust（切换 dataDir 后必须调用，否则两侧写到不同目录）。
+ *
+ * Electron 路径（无宿主）直接返回 null，保持原行为。
+ * 宿主可用但同步失败时**必须向上抛**：若静默吞掉，Rust 会继续指向旧目录，
+ * 而 Node 已经切到新目录 —— 两侧分叉且前端还收到 {ok:true}，属于静默数据错位。
+ * 抛出后由 safeHandle 转成 {error}，调用方（dataDir:set/reset）不会继续写盘。
+ */
+export async function syncDataDirToHost(target = DATA_DIR) {
+  if (!hostAvailable()) return null
+  return await globalThis.__BM_HOST__('store.setDataDir', { path: target })
+}
+
 export function getDataDir() { return DATA_DIR }
-export function saveDataDirPreference(dataDir = DATA_DIR) {
+export async function saveDataDirPreference(dataDir = DATA_DIR) {
   const settingsPath = path.join(DEFAULT_DATA_DIR, 'settings.json')
   const current = readJSON(settingsPath, {})
-  writeJSON(settingsPath, {
+  // DEFAULT_DATA_DIR === DATA_DIR 时该路径就是被接管的 settings.json，
+  // 走双模；自定义目录时它是「默认目录下的指针文件」，Rust 不碰，走 fs。
+  await writeJsonDual('settings', settingsPath, {
     ...current,
     dataDir: dataDir === DEFAULT_DATA_DIR ? '' : dataDir
   })
 }
-export function setDataDir(newPath) {
+export async function setDataDir(newPath) {
   if (!newPath) return false
   const parent = path.dirname(newPath)
   if (!fs.existsSync(parent)) {
@@ -59,6 +228,7 @@ export function setDataDir(newPath) {
     try { fs.mkdirSync(newPath, { recursive: true }) } catch { return false }
   }
   reloadPaths(newPath)
+  await syncDataDirToHost(newPath)
   return true
 }
 
@@ -162,11 +332,13 @@ const DEFAULT_CATEGORIES = [
 ]
 
 // ---- 业务存取 ----
+// 读：保持 fs 同步读，一行不改（INV-3 只读镜像 —— 磁盘永远是 Rust 刚写完的最新快照）
 export function loadBookmarks() {
   return readJSON(FILES.bookmarks, [])
 }
-export function saveBookmarks(list) {
-  writeJSON(FILES.bookmarks, list)
+// 写：双模 async（Tauri 且域已接管 → 请求 Rust 写；否则 fs 写）
+export async function saveBookmarks(list) {
+  await writeJsonDual('bookmarks', FILES.bookmarks, list)
 }
 
 export function loadCategories() {
@@ -180,8 +352,8 @@ export function loadCategories() {
     return { ...c, tags: c.tags || (def ? def.tags : []) }
   })
 }
-export function saveCategories(cats) {
-  writeJSON(FILES.categories, cats)
+export async function saveCategories(cats) {
+  await writeJsonDual('categories', FILES.categories, cats)
 }
 
 export function loadSettings() {
@@ -195,10 +367,10 @@ export function loadSettings() {
     proxy: { ...DEFAULT_SETTINGS.proxy, ...(s.proxy || {}) }
   }
 }
-export function saveSettings(settings) {
+export async function saveSettings(settings) {
   // 确保 dataDir 被记录（用于下次启动恢复自定义目录）
   settings.dataDir = DATA_DIR
-  writeJSON(FILES.settings, settings)
+  await writeJsonDual('settings', FILES.settings, settings)
 }
 
 export function loadSnapshots() {

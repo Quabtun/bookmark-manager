@@ -10,10 +10,11 @@ import { initUpdater, isDownloading, isInstalling, isInstallDone } from './updat
 import { createUpdaterWindow, getUpdaterWindow, closeUpdaterWindow, registerUpdaterWindowIpc, focusUpdaterWindow } from './updater-window.js'
 
 // 仅在数据文件不存在时创建默认文件；已有文件即使损坏也不覆盖，避免启动时清空用户数据
+// saveXxx 在 Tauri 双模下为 async（需要 await）；Electron 路径下同样成立，行为不变。
 try {
-  if (!fs.existsSync(FILES.settings)) saveSettings(loadSettings())
-  if (!fs.existsSync(FILES.categories)) saveCategories(loadCategories())
-  if (!fs.existsSync(FILES.bookmarks)) saveBookmarks(loadBookmarks())
+  if (!fs.existsSync(FILES.settings)) await saveSettings(loadSettings())
+  if (!fs.existsSync(FILES.categories)) await saveCategories(loadCategories())
+  if (!fs.existsSync(FILES.bookmarks)) await saveBookmarks(loadBookmarks())
 } catch (e) { console.error('init save error:', e) }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))

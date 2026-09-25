@@ -6,7 +6,7 @@ import {
   loadCategories, saveCategories,
   loadSettings, saveSettings,
   FILES, FAVICONS_DIR, IMAGES_DIR, DATA_DIR, DEFAULT_DATA_DIR,
-  getDataDir, setDataDir, saveDataDirPreference
+  getDataDir, setDataDir, saveDataDirPreference, withDomainTx
 } from './store.js'
 import { startAutoBackup, stopAutoBackup, createBackupNow, listBackups } from './backup.js'
 import { createPreviewWindow, closePreviewWindow, listPreviewWindows, closeAllPreviewWindows, focusPreviewWindow } from './preview-windows.js'
@@ -63,6 +63,21 @@ function safeHandle(channel, handler) {
   })
 }
 
+/**
+ * 与 safeHandle 相同，但把 handler 整体放进「域事务锁」内执行。
+ *
+ * 适用：所有存在「loadXxx() → mutate → await saveXxx()」的 handler。
+ * saveXxx 改成 async 后读-改-写之间有了 yield 点，并发调用会基于同一份旧快照
+ * 互相覆盖（lost update）；放进锁内即等价于改动前的「同一个 tick 内原子完成」。
+ *
+ * @param {string} channel
+ * @param {string|string[]} kinds 涉及的域（多域按固定顺序加锁，不会死锁）
+ * @param {Function} handler
+ */
+function safeHandleTx(channel, kinds, handler) {
+  return safeHandle(channel, async (evt, ...args) => await withDomainTx(kinds, () => handler(evt, ...args)))
+}
+
 // URL 验证工具函数：只允许 http/https 协议，拒绝 javascript:、file: 等危险协议
 function isValidHttpUrl(str) {
   if (typeof str !== 'string' || str.length === 0 || str.length > 4096) return false
@@ -108,7 +123,7 @@ export function registerIpc() {
 
   // ---- 书签 ----
   safeHandle('bm:list', async () => loadBookmarks())
-  safeHandle('bm:save', async (_e, list) => {
+  safeHandleTx('bm:save', 'bookmarks', async (_e, list) => {
     if (!Array.isArray(list) || list.length > 10000 || !list.every((bookmark) => bookmark && typeof bookmark === 'object' && isValidId(bookmark.id) && isValidHttpUrl(bookmark.url))) {
       return { error: '书签数据格式无效' }
     }
@@ -124,11 +139,11 @@ export function registerIpc() {
       }
       return result
     })
-    saveBookmarks(merged)
+    await saveBookmarks(merged)
     return true
   })
 
-  safeHandle('bm:add', async (_e, bookmark) => {
+  safeHandleTx('bm:add', 'bookmarks', async (_e, bookmark) => {
     // URL 验证：拒绝 javascript:、file: 等非 http/https 协议
     if (!bookmark || !bookmark.url || !isValidHttpUrl(bookmark.url)) {
       return { error: '无效的 URL，仅允许 http/https 协议' }
@@ -162,33 +177,36 @@ export function registerIpc() {
       addedAt: Date.now()
     }
     list.push(bm)
-    saveBookmarks(list)
+    await saveBookmarks(list)
     // 后台抓图标（原子更新，不重新加载整个列表）
     const addedId = bm.id
     const addedUrl = bm.url
-    fetchFavicon(addedUrl).then((fname) => {
-      if (fname) {
+    fetchFavicon(addedUrl).then(async (fname) => {
+      if (!fname) return
+      // 读-改-写必须在域事务锁内：这里是 fire-and-forget，多个富化回调会并发跑
+      await withDomainTx('bookmarks', async () => {
         const arr = loadBookmarks()
         const idx = arr.findIndex((x) => x.id === addedId)
-        if (idx !== -1) { arr[idx].favicon = fname; saveBookmarks(arr) }
-        send('bm:favicon-updated', { id: addedId, favicon: fname })
-      }
+        if (idx !== -1) { arr[idx].favicon = fname; await saveBookmarks(arr) }
+      })
+      send('bm:favicon-updated', { id: addedId, favicon: fname })
     }).catch(() => {})
     // 后台抓网页截图（延迟 2 秒，避免与 favicon 抢占资源）
     setTimeout(() => {
-      captureScreenshot(addedUrl).then((result) => {
-        if (result.ok) {
+      captureScreenshot(addedUrl).then(async (result) => {
+        if (!result.ok) return
+        await withDomainTx('bookmarks', async () => {
           const arr = loadBookmarks()
           const idx = arr.findIndex((x) => x.id === addedId)
-          if (idx !== -1) { arr[idx].screenshot = result.file; saveBookmarks(arr) }
-          send('bm:screenshot-updated', { id: addedId, screenshot: result.file })
-        }
+          if (idx !== -1) { arr[idx].screenshot = result.file; await saveBookmarks(arr) }
+        })
+        send('bm:screenshot-updated', { id: addedId, screenshot: result.file })
       }).catch(() => {})
     }, 2000)
     return bm
   })
 
-  safeHandle('bm:update', async (_e, id, patch) => {
+  safeHandleTx('bm:update', 'bookmarks', async (_e, id, patch) => {
     if (!isValidId(id) || !patch || typeof patch !== 'object' || Array.isArray(patch)) return { error: '书签更新数据无效' }
     if (patch.url !== undefined && !isValidHttpUrl(patch.url)) return { error: '无效的 URL，仅允许 http/https 协议' }
     const list = loadBookmarks()
@@ -209,36 +227,42 @@ export function registerIpc() {
       list[idx].manualCategoryId = patch.categoryId
       list[idx].manualSet = true
     }
-    saveBookmarks(list)
+    await saveBookmarks(list)
     if (urlChanged) {
       // 重新抓图标
-      fetchFavicon(patch.url).then((fname) => {
-        if (fname) {
+      fetchFavicon(patch.url).then(async (fname) => {
+        if (!fname) return
+        let updated = false
+        await withDomainTx('bookmarks', async () => {
           const arr = loadBookmarks()
           const i = arr.findIndex((x) => x.id === id)
-          if (i !== -1) { arr[i].favicon = fname; saveBookmarks(arr); send('bm:favicon-updated', { id, favicon: fname }) }
-        }
+          if (i !== -1) { arr[i].favicon = fname; updated = true; await saveBookmarks(arr) }
+        })
+        if (updated) send('bm:favicon-updated', { id, favicon: fname })
       }).catch(() => {})
       // 重新抓截图
-      captureScreenshot(patch.url).then((result) => {
-        if (result.ok) {
+      captureScreenshot(patch.url).then(async (result) => {
+        if (!result.ok) return
+        let updated = false
+        await withDomainTx('bookmarks', async () => {
           const arr = loadBookmarks()
           const i = arr.findIndex((x) => x.id === id)
-          if (i !== -1) { arr[i].screenshot = result.file; saveBookmarks(arr); send('bm:screenshot-updated', { id, screenshot: result.file }) }
-        }
+          if (i !== -1) { arr[i].screenshot = result.file; updated = true; await saveBookmarks(arr) }
+        })
+        if (updated) send('bm:screenshot-updated', { id, screenshot: result.file })
       }).catch(() => {})
     }
     return list[idx]
   })
 
-  safeHandle('bm:delete', async (_e, id) => {
+  safeHandleTx('bm:delete', 'bookmarks', async (_e, id) => {
     const list = loadBookmarks().filter((x) => x.id !== id)
-    saveBookmarks(list)
+    await saveBookmarks(list)
     return true
   })
 
   // 批量更新书签（仅走白名单字段），用于批量移动分类等场景
-  safeHandle('bm:updateBatch', async (_e, items) => {
+  safeHandleTx('bm:updateBatch', 'bookmarks', async (_e, items) => {
     if (!Array.isArray(items) || items.length === 0) return { error: '批量更新数据无效', count: 0 }
     if (items.length > 5000) return { error: '单次批量更新不能超过 5000 条', count: 0 }
     const list = loadBookmarks()
@@ -265,38 +289,46 @@ export function registerIpc() {
       if (urlChanged) changedUrls.push(safePatch.url)
       count++
     }
-    if (count > 0) saveBookmarks(list)
+    if (count > 0) await saveBookmarks(list)
     // URL 变化的批量重新抓图标/截图（每条独立异步）
     for (const url of changedUrls) {
-      fetchFavicon(url).then((fname) => {
+      fetchFavicon(url).then(async (fname) => {
         if (!fname) return
-        const arr = loadBookmarks()
-        for (let i = 0; i < arr.length; i++) {
-          if (arr[i].url === url) {
-            arr[i].favicon = fname
-            send('bm:favicon-updated', { id: arr[i].id, favicon: fname })
-            break
+        let hitId = null
+        await withDomainTx('bookmarks', async () => {
+          const arr = loadBookmarks()
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i].url === url) {
+              arr[i].favicon = fname
+              hitId = arr[i].id
+              break
+            }
           }
-        }
-        saveBookmarks(arr)
+          await saveBookmarks(arr)
+        })
+        if (hitId) send('bm:favicon-updated', { id: hitId, favicon: fname })
       }).catch(() => {})
-      captureScreenshot(url).then((result) => {
+      captureScreenshot(url).then(async (result) => {
         if (!result.ok) return
-        const arr = loadBookmarks()
-        for (let i = 0; i < arr.length; i++) {
-          if (arr[i].url === url) {
-            arr[i].screenshot = result.file
-            send('bm:screenshot-updated', { id: arr[i].id, screenshot: result.file })
-            break
+        let hitId = null
+        await withDomainTx('bookmarks', async () => {
+          const arr = loadBookmarks()
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i].url === url) {
+              arr[i].screenshot = result.file
+              hitId = arr[i].id
+              break
+            }
           }
-        }
-        saveBookmarks(arr)
+          await saveBookmarks(arr)
+        })
+        if (hitId) send('bm:screenshot-updated', { id: hitId, screenshot: result.file })
       }).catch(() => {})
     }
     return { count }
   })
 
-  safeHandle('bm:removeDuplicates', async () => {
+  safeHandleTx('bm:removeDuplicates', 'bookmarks', async () => {
     const list = loadBookmarks()
     const seen = new Map()
     const toKeep = []
@@ -305,12 +337,12 @@ export function registerIpc() {
       const key = (bm.url || '').trim().toLowerCase()
       if (seen.has(key)) { removed++ } else { seen.set(key, bm); toKeep.push(bm) }
     }
-    saveBookmarks(toKeep)
+    await saveBookmarks(toKeep)
     return { removed, kept: toKeep.length }
   })
 
   // 批量更新排序序号
-  safeHandle('bm:reorder', async (_e, orders) => {
+  safeHandleTx('bm:reorder', 'bookmarks', async (_e, orders) => {
     // orders: [{ id, order }]
     const list = loadBookmarks()
     const map = new Map(orders.map(o => [o.id, o.order]))
@@ -321,7 +353,7 @@ export function registerIpc() {
         changed++
       }
     }
-    if (changed > 0) saveBookmarks(list)
+    if (changed > 0) await saveBookmarks(list)
     return { changed }
   })
 
@@ -344,35 +376,50 @@ export function registerIpc() {
     }
   })
 
-  safeHandle('bm:clearAll', async () => {
-    saveBookmarks([])
+  safeHandleTx('bm:clearAll', 'bookmarks', async () => {
+    await saveBookmarks([])
     return { ok: true }
   })
 
-  safeHandle('bm:deleteBatch', async (_e, ids) => {
+  safeHandleTx('bm:deleteBatch', 'bookmarks', async (_e, ids) => {
     if (!isStringArray(ids)) return { error: '书签 ID 列表无效' }
     const set = new Set(ids)
     const list = loadBookmarks().filter((x) => !set.has(x.id))
-    saveBookmarks(list)
+    await saveBookmarks(list)
     return true
+  })
+
+  // 批量移入回收站（软删除）：一次 IPC、一次落盘。
+  // 与 bm:deleteBatch（硬删除，不可恢复）区分开——批量删除/去重这类场景
+  // 需要「可撤销」，此前只能逐条 bm:update，N 条就是 N 次全量写盘。
+  safeHandleTx('bm:recycleBatch', 'bookmarks', async (_e, ids) => {
+    if (!isStringArray(ids)) return { error: '书签 ID 列表无效' }
+    const set = new Set(ids)
+    if (set.size === 0) return { count: 0 }
+    const now = new Date().toISOString()
+    const list = loadBookmarks().map((b) =>
+      set.has(b.id) ? { ...b, recycled: true, recycledAt: now } : b
+    )
+    await saveBookmarks(list)
+    return { count: set.size }
   })
 
   // ---- 分类 ----
   safeHandle('cat:list', async () => loadCategories())
-  safeHandle('cat:save', async (_e, cats) => {
+  safeHandleTx('cat:save', 'categories', async (_e, cats) => {
     if (!isValidCategories(cats)) return { error: '分类数据格式无效' }
-    saveCategories(cats)
+    await saveCategories(cats)
     return true
   })
 
   // ---- 分类环境 ----
-  safeHandle('env:list', async () => listEnvironments())
-  safeHandle('env:create', async (_e, name, copyCurrent) => createEnvironment(name, copyCurrent))
-  safeHandle('env:switch', async (_e, envId) => switchEnvironment(envId))
-  safeHandle('env:mirror', async (_e, name) => mirrorEnvironment(name))
+  safeHandle('env:list', async () => await listEnvironments())
+  safeHandle('env:create', async (_e, name, copyCurrent) => await createEnvironment(name, copyCurrent))
+  safeHandle('env:switch', async (_e, envId) => await switchEnvironment(envId))
+  safeHandle('env:mirror', async (_e, name) => await mirrorEnvironment(name))
   safeHandle('env:delete', async (_e, envId) => deleteEnvironment(envId))
   safeHandle('env:rename', async (_e, envId, name) => renameEnvironment(envId, name))
-  safeHandle('env:ensure', async () => ensureDefaultEnvironment())
+  safeHandle('env:ensure', async () => await ensureDefaultEnvironment())
 
   // ---- favicon ----
   safeHandle('favicon:fetch', async (_e, url) => fetchFavicon(url))
@@ -452,16 +499,21 @@ export function registerIpc() {
 
   // ---- 网页截图 ----
   safeHandle('screenshot:capture', async (_e, url, options) => {
+    // 截图本身可能耗时数秒 —— 只在「读-改-写」这一段加锁，不整段持有
     const result = await captureScreenshot(url, options)
     if (result.ok) {
       // 更新书签的 screenshot 字段
-      const arr = loadBookmarks()
-      const idx = arr.findIndex((x) => x.url === url)
-      if (idx !== -1) {
-        arr[idx].screenshot = result.file
-        saveBookmarks(arr)
-        send('bm:screenshot-updated', { id: arr[idx].id, screenshot: result.file })
-      }
+      let hitId = null
+      await withDomainTx('bookmarks', async () => {
+        const arr = loadBookmarks()
+        const idx = arr.findIndex((x) => x.url === url)
+        if (idx !== -1) {
+          arr[idx].screenshot = result.file
+          hitId = arr[idx].id
+          await saveBookmarks(arr)
+        }
+      })
+      if (hitId) send('bm:screenshot-updated', { id: hitId, screenshot: result.file })
     }
     return result
   })
@@ -491,7 +543,7 @@ export function registerIpc() {
   // ---- 自动分类 ----
   safeHandle('classify:suggest', async (_e, bookmark) => suggestCategory(bookmark))
   safeHandle('classify:suggestBatch', async (_e, bookmarks) => suggestBatch(bookmarks))
-  safeHandle('classify:apply', async (_e, bookmarks, opts) => {
+  safeHandleTx('classify:apply', 'bookmarks', async (_e, bookmarks, opts) => {
     // 先自动存快照（名称含时间戳，方便区分）
     if (!Array.isArray(bookmarks)) {
       console.error('[classify:apply] bookmarks 不是数组:', typeof bookmarks, bookmarks)
@@ -510,7 +562,7 @@ export function registerIpc() {
       // 不重新抛出 — 快照创建失败不阻塞自动分类
     }
     const classified = applyAutoClassify(bookmarks, opts || {})
-    saveBookmarks(classified)
+    await saveBookmarks(classified)
     // 验证快照已写入
     const snaps = listSnapshots()
     console.log('[classify:apply] 完成，当前快照数:', snaps.length, '最新:', snaps[0]?.name)
@@ -528,13 +580,13 @@ export function registerIpc() {
     console.log('[snap:create] 快照已创建:', snap.name)
     return snap
   })
-  safeHandle('snap:restore', async (_e, snapshotId) => {
+  safeHandleTx('snap:restore', 'bookmarks', async (_e, snapshotId) => {
     const list = loadBookmarks()
     const snaps = listSnapshots()
     const snap = snaps.find(s => s.id === snapshotId)
     console.log('[snap:restore] 恢复快照:', snap?.name, '(' + snapshotId + ')')
     const { bookmarks, restored } = restoreSnapshot(list, snapshotId)
-    saveBookmarks(bookmarks)
+    await saveBookmarks(bookmarks)
     console.log('[snap:restore] 已恢复', restored, '个书签')
     return { restored }
   })
@@ -584,7 +636,7 @@ export function registerIpc() {
     return lastCatId
   }
 
-  safeHandle('io:importFromBrowser', async (_e, browserPath) => {
+  safeHandleTx('io:importFromBrowser', ['bookmarks', 'categories'], async (_e, browserPath) => {
     // 路径白名单验证：只允许通过 detectBrowserBookmarks 检测到的路径
     const detected = detectBrowserBookmarks()
     const allowedPaths = new Set(detected.map(d => d.path))
@@ -636,12 +688,12 @@ export function registerIpc() {
         await new Promise(r => setTimeout(r, 0))
       }
     }
-    saveBookmarks(list)
-    saveCategories(cats)
+    await saveBookmarks(list)
+    await saveCategories(cats)
     return { imported: added, parsed: parsed.length, skipped }
   })
 
-  safeHandle('io:importHtml', async () => {
+  safeHandleTx('io:importHtml', 'bookmarks', async () => {
     const res = await dialog.showOpenDialog(getMainWindow(), {
       title: '导入浏览器书签',
       filters: [{ name: '书签 HTML', extensions: ['html', 'htm'] }],
@@ -699,11 +751,11 @@ export function registerIpc() {
       })
       added++
     }
-    saveBookmarks(list)
+    await saveBookmarks(list)
     return { imported: added, parsed: parsed.length, skipped }
   })
 
-  safeHandle('io:importCsv', async () => {
+  safeHandleTx('io:importCsv', 'bookmarks', async () => {
     const res = await dialog.showOpenDialog(getMainWindow(), {
       title: '导入 CSV 书签',
       filters: [{ name: 'CSV 文件', extensions: ['csv', 'txt'] }],
@@ -753,7 +805,7 @@ export function registerIpc() {
       })
       added++
     }
-    saveBookmarks(list)
+    await saveBookmarks(list)
     return { imported: added, parsed: parsed.length, skipped }
   })
 
@@ -813,7 +865,7 @@ export function registerIpc() {
     return { exported: true, path: res.filePath }
   })
 
-  safeHandle('io:importJson', async () => {
+  safeHandleTx('io:importJson', ['bookmarks', 'categories'], async () => {
     const res = await dialog.showOpenDialog(getMainWindow(), {
       title: '导入 JSON 备份',
       filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -849,8 +901,8 @@ export function registerIpc() {
       return { imported: 0, skipped, error: '备份中没有可导入的 http/https 书签' }
     }
 
-    saveBookmarks(validBookmarks)
-    if (Array.isArray(data.categories)) saveCategories(data.categories)
+    await saveBookmarks(validBookmarks)
+    if (Array.isArray(data.categories)) await saveCategories(data.categories)
     return { imported: validBookmarks.length, categories: (data.categories || []).length, skipped }
   })
 
@@ -878,7 +930,7 @@ export function registerIpc() {
   })
 
   // ---- Pocket CSV 导入 ----
-  safeHandle('io:importPocketCsv', async () => {
+  safeHandleTx('io:importPocketCsv', 'bookmarks', async () => {
     const res = await dialog.showOpenDialog(getMainWindow(), {
       title: '从 Pocket 导入 CSV',
       filters: [{ name: 'CSV', extensions: ['csv'] }],
@@ -925,7 +977,7 @@ export function registerIpc() {
       })
       added++
     }
-    saveBookmarks(list)
+    await saveBookmarks(list)
     return { imported: added, parsed: parsed.length, skipped }
   })
 
@@ -995,9 +1047,9 @@ export function registerIpc() {
     return result
   })
 
-  safeHandle('settings:save', async (_e, s) => {
+  safeHandleTx('settings:save', 'settings', async (_e, s) => {
     if (!isValidSettings(s)) return { error: '设置数据格式无效' }
-    saveSettings(s)
+    await saveSettings(s)
     clearProxyCache()  // 设置变更时清除代理缓存
     console.log('[settings:save] written to', FILES.settings)
     return true
@@ -1013,29 +1065,29 @@ export function registerIpc() {
     if (res.canceled || !res.filePaths.length) return { canceled: true }
     return { path: res.filePaths[0] }
   })
-  safeHandle('dataDir:set', async (_e, newPath) => {
+  safeHandleTx('dataDir:set', 'settings', async (_e, newPath) => {
     if (!newPath || newPath === getDataDir()) return { ok: true, path: getDataDir() }
-    const ok = setDataDir(newPath)
+    const ok = await setDataDir(newPath)
     if (ok) {
       resetCredentialCache()
       resetCookieCache()
-      saveDataDirPreference(getDataDir())
-      saveSettings(loadSettings())
+      await saveDataDirPreference(getDataDir())
+      await saveSettings(loadSettings())
       return { ok: true, path: getDataDir() }
     }
     return { ok: false, error: '无法创建数据目录: ' + newPath }
   })
-  safeHandle('dataDir:reset', async () => {
-    setDataDir(DEFAULT_DATA_DIR)
+  safeHandleTx('dataDir:reset', 'settings', async () => {
+    await setDataDir(DEFAULT_DATA_DIR)
     resetCredentialCache()
     resetCookieCache()
-    saveDataDirPreference(DEFAULT_DATA_DIR)
-    saveSettings(loadSettings())
+    await saveDataDirPreference(DEFAULT_DATA_DIR)
+    await saveSettings(loadSettings())
     return { ok: true, path: getDataDir() }
   })
 
   // ---- GeoIP mmdb 导入 ----
-  safeHandle('geoip:importMmdb', async (_e, kind /* 'city'|'asn' */) => {
+  safeHandleTx('geoip:importMmdb', 'settings', async (_e, kind /* 'city'|'asn' */) => {
     const res = await dialog.showOpenDialog(getMainWindow(), {
       title: '选择 ' + (kind === 'asn' ? 'ASN' : 'City') + ' GeoLite2 数据库',
       filters: [{ name: 'MaxMind DB', extensions: ['mmdb'] }],
@@ -1049,7 +1101,7 @@ export function registerIpc() {
     const settings = loadSettings()
     if (kind === 'asn') settings.geoip.asnMmdbPath = dest
     else settings.geoip.cityMmdbPath = dest
-    saveSettings(settings)
+    await saveSettings(settings)
     return { imported: true, path: dest }
   })
 

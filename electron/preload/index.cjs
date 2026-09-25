@@ -5,7 +5,7 @@ const ALLOWED_CHANNELS = new Set([
   // 书签
   'bm:list', 'bm:save', 'bm:add', 'bm:update', 'bm:delete',
   'bm:removeDuplicates', 'bm:clearAll', 'bm:deleteBatch',
-  'bm:reorder', 'bm:qrcode',
+  'bm:reorder', 'bm:qrcode', 'bm:updateBatch', 'bm:recycleBatch',
   // 锁屏
   'lock:check',
   // 分类
