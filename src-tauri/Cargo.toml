@@ -1,0 +1,43 @@
+[package]
+name = "bookmark-manager"
+version = "1.4.31"
+description = "本地书签管理器 - 纯本地、安全、自动校验与分类"
+authors = ["Quabtun"]
+license = "MIT"
+repository = "https://github.com/Quabtun/bookmark-manager.git"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "bookmark_manager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+# 依赖收敛：schemars 0.8.22（tauri-utils / tauri-build 的依赖）需要 indexmap 1.x
+# 的 std 特性，否则 IndexMap 第三个泛型 S 没有 RandomState 默认值而编译失败。
+# indexmap 1.9.3 没有 default 特性，必须显式打开 std。
+indexmap = { version = "1", features = ["std"] }
+
+[dependencies]
+tauri = { version = "2", features = ["devtools"] }
+# 同上：正常依赖图里的 tauri-utils/schemars 同样需要
+indexmap = { version = "1", features = ["std"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+# URL 解析必须用真正的 WHATWG 实现，与前端 `new URL()` 同源：
+# 手写「前缀 + 扫空白」判定会把带空格/制表符的合法 URL 全部拒掉
+# （"https://example.com/my file.pdf"、"?q=a b" 等浏览器导出的书签里很常见），
+# 一旦误拒，bm:save 会对整批数据返回 {error} —— 用户一条都存不进去。
+# url 2.5.8 本就是 tauri 依赖树里的传递依赖（Cargo.lock 已存在且已编译），
+# 声明为直接依赖不会引入新的编译单元。
+url = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

@@ -1,6 +1,12 @@
 node_modules/
 dist/
 dist-electron/
+# Tauri 构建产物（6.5G）与打包后端（84M，含 node.exe）。
+# 两者都能由 `scripts/prepare-tauri.mjs` + `cargo build` 重新生成：
+# tauri.conf.json 的 beforeBuildCommand 会先跑 prepare 再构建，忽略它们不影响任何构建。
+# 曾因缺失这两条，一次 `git add src-tauri` 就会把 6.5GB 塞进版本库。
+src-tauri/target/
+src-tauri/resources/
 release/
 release*/
 release2/
