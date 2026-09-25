@@ -7,6 +7,9 @@ dist-electron/
 # 曾因缺失这两条，一次 `git add src-tauri` 就会把 6.5GB 塞进版本库。
 src-tauri/target/
 src-tauri/resources/
+# tauri-build 生成的 IPC schema（309K，构建期按命令签名重新生成，不是源码）。
+# 提交它会让每次增删 Rust 命令都产生一堆无意义的 diff。
+src-tauri/gen/
 release/
 release*/
 release2/
