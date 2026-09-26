@@ -22,6 +22,8 @@ let child = null
 const pending = new Map()
 let seq = 0
 let sock = null
+// 侧车 ready 帧上报的通道清单（与 bm_status.channels 同源），供注册检查使用
+let readyChannels = []
 
 const ask = (channel, args = []) =>
   new Promise((resolve) => {
@@ -45,7 +47,8 @@ const server = net.createServer((s) => {
       try { msg = JSON.parse(line) } catch { console.log('[host] 无法解析:', line.slice(0, 120)); continue }
 
       if (msg.type === 'ready') {
-        console.log('[host] ready ok=%s 通道数=%d', msg.ok, (msg.channels || []).length)
+        readyChannels = msg.channels || []
+        console.log('[host] ready ok=%s 通道数=%d', msg.ok, readyChannels.length)
         run()
       } else if (msg.type === 'event') {
         console.log('[host] 事件:', msg.channel)
@@ -64,6 +67,12 @@ async function run() {
   const show = async (label, channel, args = [], fmt) => {
     const r = await ask(channel, args)
     console.log(`[host] ${label} → ` + (r.ok ? fmt(r.result) : 'ERR: ' + r.error))
+  }
+  // T05-b：Rust 接管 bm:add / bm:update / bm:updateBatch 后，写盘完成会反向
+  // 投递 bm:enrich 给侧车做 favicon 富化。该通道必须已注册，否则每次新增书签
+  // 都会在侧车日志里留下一条「未注册的 IPC 通道」（主流程不受影响，但富化全丢）。
+  for (const ch of ['bm:enrich']) {
+    console.log(`[host] 通道注册检查 ${ch} → ${readyChannels.includes(ch) ? '已注册' : '缺失'}`)
   }
   await show('bm:list', 'bm:list', [], (v) => (Array.isArray(v) ? `${v.length} 条书签` : JSON.stringify(v).slice(0, 120)))
   await show('cat:list', 'cat:list', [], (v) => (Array.isArray(v) ? `${v.length} 个分类` : JSON.stringify(v).slice(0, 120)))

@@ -72,8 +72,14 @@ const OWNED_KINDS = new Set(
     : parseOwnedSpec(process.env.BM_RUST_DOMAINS)
 )
 
-/** 宿主反向 RPC 是否可用（Electron 路径恒为 false → 行为逐字不变） */
-function hostAvailable() {
+/**
+ * 宿主反向 RPC 是否可用（Electron 路径恒为 false → 行为逐字不变）。
+ *
+ * 导出给 screenshot.js 做「Tauri 侧车下截图不可用」的止损判定：
+ * 侧车的 `capturePage()` 返回空 Buffer，`image.toPNG()` 会抛 TypeError，
+ * 与其白等 3 秒再失败，不如在入口直接返回不可用。
+ */
+export function hostAvailable() {
   return typeof globalThis.__BM_HOST__ === 'function'
 }
 

@@ -313,6 +313,9 @@ classDiagram
 **T04 只读高频**：`bm:list`、`cat:list`、`settings:get`、`dataDir:get`
 **T05 写通道**：`bm:save`、`bm:add`、`bm:update`、`bm:delete`、`bm:updateBatch`、`bm:reorder`、`bm:clearAll`、`bm:deleteBatch`、`bm:recycleBatch`、`bm:removeDuplicates`、`cat:save`、`settings:save`
 
+> **实际落地 11 个**：`settings:save` 刻意不迁（除写盘外还要调 `clearProxyCache()`，迁它需新造反向通道，
+> 收益不抵复杂度）。它留在侧车后写仍经双模 `store.js` 落到 Rust，单一写入者契约不受影响。详见 §8 T05 落地记录。
+
 ### 6.5 返回值契约（必须与 Node 完全一致）
 
 | 通道 | 返回 | 关键细节 |
@@ -320,7 +323,7 @@ classDiagram
 | `bm:list` | `Array` | 文件不存在 → `[]` |
 | `bm:save` | `true` \| `{error}` | 需复制 serverFields 合并：`['favicon','screenshot','previewHash','geo','whois']`，existing 非 null 且 incoming 不同 → 保留 existing |
 | `bm:add` | `Bookmark` \| `{error}` | id = `bm-<Date.now()>-<rand5>`；默认值见 ipc.js:137-163；**后台富化**见 §7.3 |
-| `bm:update` | `Bookmark` \| `null` \| `{error}` | 字段白名单 22 项；`_isManual` 触发 `manualCategoryId/manualSet`；写 `updatedAt`；URL 变化触发重新富化 |
+| `bm:update` | `Bookmark` \| `null` \| `{error}` | 字段白名单 **25** 项（ipc.js:113 的 `BM_UPDATE_ALLOWED_FIELDS`）；`_isManual` 触发 `manualCategoryId/manualSet`（注意 `categoryId: null` 也算「显式改动」）；写 `updatedAt`；URL 变化触发重新富化 |
 | `bm:delete` | `true` | |
 | `bm:updateBatch` | `{count}` \| `{error,count:0}` | 上限 5000 |
 | `bm:removeDuplicates` | `{removed, kept}` | 按 `url.trim().toLowerCase()` 去重 |
@@ -540,20 +543,47 @@ sequenceDiagram
 ### T05 — 写通道直连 Rust + 一致性验收与开关收敛 【P0】
 
 - **目标**：把 §6.4 的 12 个写通道搬到 Rust；交付自动验收脚本；把默认域开关从 `none` 切成 `all`。
+- **现状（重要）**：**通道已搬完 11 个，默认开关仍是 `none`，翻转尚未执行。**
+  T05 拆成三拨：T05-a（8 个纯写）/ T05-b（3 个富化通道）已完成；**T05-c「默认开关 `none` → `all`」未执行**，
+  且不在通道搬运的同一动作里做 —— 翻转会改变线上默认行为，必须先拿到 QA 对 T05-b 的验收结论，
+  以及「翻转后仍留在 Node 侧的批量读-改-写（`io:import*` / 快照恢复）会不会与 Rust 原生通道互相覆盖」的清单并定夺。
+  因此本节「目标」里的第三项（切 `all`）**当前是未完成项**，不要照着它理解现状。
 - **涉及文件**
-  - `src-tauri/src/cmds.rs`（改：12 个写处理器 + 后台富化编排）
-  - `scripts/verify-phase2.mjs`（新：一致性验收）
+  - `src-tauri/src/cmds.rs`（改：11 个写处理器 + 后台富化编排）
+  - `scripts/verify-phase2.mjs`（T02/T03 的一致性验收，宿主侧是 Node 模拟）
+  - `scripts/verify-t05c.mjs`（新：T05-c 真实数据端到端验收，**宿主侧必须是真实 Rust**；已写好待执行）
   - `src/utils/tauriApi.js`（改：如需，补充诊断字段）
   - `docs/PHASE2_DESIGN.md`（改：记录验收结果与已知偏差）
 - **依赖**：T03、T04
-- **验收**
-  - `node scripts/verify-phase2.mjs` 全绿：
+- **验收**（✅ 已完成 / ⬜ 未完成）
+  - ⬜ `node scripts/verify-t05c.mjs` 全绿（**T05-c 翻转前的准出条件**，脚本已就绪，未执行）：
     1. **往返无损**：`bm:list` 996 条 → `bm:save` 全量回写 → 重新 `bm:list`，逐条逐字段深度相等（含 `geo`/`whois` 嵌套对象、含 `13216312592000000` 这类大整数不被写成 `…0.0`）。
     2. **未知键保留**：`settings:get` → `settings:save` → 重读，`lockPassword` / `organizer` / `workspaces` / `smartFolders` 原样存在。
     3. **默认值语义**：删掉 `settings.json` 后 `settings:get` 返回完整 `DEFAULT_SETTINGS`；删掉 `categories.json` 后 `cat:list` 返回 9 个默认分类。
-    4. **开关对照**：`none` 与 `all` 两种模式下，同一操作序列产生的最终文件**字节级一致**（若不启用 `preserve_order`，则改为「JSON 深度相等」）。
-  - `npm run tauri:build` 产出 NSIS 安装包；安装包启动后读写真实数据正常。
-  - `npm run dev`（Electron）与 `npm run build` 仍然可用。
+    4. **开关对照**：`none` 与 `all` 两种模式下，同一操作序列产生的最终文件**字节级一致**（不启用 `preserve_order`，故脚本按「JSON 深度相等」比对，并抹平 `id`/`createdAt`/`updatedAt` 这类每次运行必然不同的字段）。
+  - ✅ **11 个写通道 + 4 个只读通道与真实侧车逐通道差分一致**（T05-a 8 个 / T05-b 3 个，共 26 个用例；`cargo test` 内用真实侧车 `qa_e2e::start` 比对返回值 + 落盘 + 磁盘==缓存）。
+  - ⬜ **默认开关翻转**（`none` → `all`）—— T05-c，未执行。
+  - ⬜ **真实数据端到端**（996 书签 / 27 分类 / 设置，在临时副本上跑）—— 脚本已就绪，未执行。
+  - ⬜ **回滚验证**：`BM_RUST_DOMAINS=none` 重启后行为回到阶段一 —— 脚本已就绪，未执行。
+  - ⬜ **安装包验证**：`npm run tauri:build` 产出 NSIS 安装包；安装包启动后读写真实数据正常。
+  - ✅ `npm run dev`（Electron）与 `npm run build` 仍然可用（87 个 `node --test` 用例 + 两个 vite 构建均通过）。
+
+#### T05 落地记录（分 a/b 两拨）
+
+| 拨次 | 通道 | 状态 |
+|---|---|---|
+| T05-a | `bm:save`、`bm:delete`、`bm:deleteBatch`、`bm:recycleBatch`、`bm:clearAll`、`bm:reorder`、`bm:removeDuplicates`、`cat:save` | ✅ 已由 Rust 接管（8 个纯写，无异步副作用） |
+| T05-b | `bm:add`、`bm:update`、`bm:updateBatch` | ✅ 已由 Rust 接管（3 个，写盘后投递 `bm:enrich` 富化） |
+| — | `settings:save` | ❌ **刻意不迁**（见下） |
+
+**一处刻意的缩范围：12 → 11。** `settings:save`（ipc.js:1050）除了写盘还要调一行 `clearProxyCache()`。
+迁它就得凭空发明一个 `settings:afterSave` 反向通道去清 Node 侧的代理缓存 —— 收益不抵复杂度。
+它留在侧车后，写仍然经双模 `store.js` 落到 Rust，**单一写入者契约不受影响**。
+同理，T05 **不改默认开关**（仍为 `none`）：开关翻转是独立的发布动作，不在本批范围。
+
+**富化编排**（`bm:add` / `bm:update` / `bm:updateBatch`）：Rust 写盘并**释放域事务锁之后**，
+`tauri::async_runtime::spawn` 一个 fire-and-forget 的 `bm:enrich` 交给侧车（要用 Node 的网络能力）。
+侧车落盘用字段级 `store.patch`，**不**走「读全量 → 改 → 写全量」—— 后者会与 Rust 的整域回写互相覆盖。
 
 ---
 

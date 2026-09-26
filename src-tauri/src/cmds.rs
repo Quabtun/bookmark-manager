@@ -14,8 +14,15 @@
 //! - T05-a（本批）：加入 8 个**纯写**分支（无异步副作用，可逐字对齐 Node）：
 //!   `bm:save` / `bm:delete` / `bm:deleteBatch` / `bm:recycleBatch` / `bm:clearAll` /
 //!   `bm:reorder` / `bm:removeDuplicates` / `cat:save`。
-//! - T05-b（后续）：`bm:add` / `bm:update` / `bm:updateBatch` / `settings:save`
-//!   —— 这 4 个带 favicon/截图富化编排与 `clearProxyCache()` 副作用。
+//! - T05-b（本批）：`bm:add` / `bm:update` / `bm:updateBatch` —— 带 favicon/截图富化编排。
+//!   富化不在 Rust 侧做（要用 Node 的网络与窗口能力），而是**写盘完成后** spawn 一个
+//!   `bm:enrich` 交给侧车；侧车落盘用字段级 `store.patch`，不整域回写。
+//!
+//! ## 一处刻意的缩范围：`settings:save` 不迁（12 → 11）
+//! 设计文档列了 12 个写通道，其中 `settings:save`（ipc.js:1050）额外要调一行
+//! `clearProxyCache()`。迁它就得凭空发明一个 `settings:afterSave` 反向通道去清
+//! Node 侧的代理缓存，收益不抵复杂度。它留在侧车后，写依然经双模 `store.js`
+//! 落到 Rust，**单一写入者契约不受影响**，故本批实际只迁 11 个。
 //!
 //! ## 接管门控
 //! 每个分支只在 `BM_RUST_DOMAINS` 接管该域时命中，否则返回 `None` 转发侧车。
@@ -27,7 +34,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::bridge::Bridge;
 use crate::models::{spread_merge, BmError, Json, Kind};
@@ -42,52 +49,113 @@ static NULL: Value = Value::Null;
 #[allow(unused_variables)]
 pub fn dispatch(
     app: &AppHandle,
-    bridge: &Bridge,
+    _bridge: &Bridge,
     store: &Arc<Store>,
     channel: &str,
     args: &[Json],
 ) -> Option<Result<Json, String>> {
-    dispatch_store(store, channel, args)
+    let outcome = dispatch_store_inner(store, channel, args);
+    // 富化必须在域事务锁**释放之后**触发（dispatch_store_inner 返回时锁已释放）。
+    // 这里只是投递一个 fire-and-forget 的侧车调用，不等待结果。
+    if let Some(result) = &outcome {
+        for request in &result.enrich {
+            spawn_enrich(app, request.ids.clone(), request.url.clone());
+        }
+    }
+    outcome.map(|result| result.response)
+}
+
+/// 一次富化请求：一组共享同一 url 的 id + 该 url。
+#[derive(Clone)]
+pub struct EnrichRequest {
+    pub ids: Vec<String>,
+    pub url: String,
+}
+
+/// 写处理器的返回：响应体 + 零个或多个富化请求。
+pub struct WriteResult {
+    pub response: Result<Json, String>,
+    pub enrich: Vec<EnrichRequest>,
+}
+
+impl WriteResult {
+    pub fn just(response: Result<Json, String>) -> Self {
+        Self { response, enrich: Vec::new() }
+    }
+
+    pub fn with_enrich(response: Result<Json, String>, ids: Vec<String>, url: String) -> Self {
+        let enrich = if response.is_ok() && !ids.is_empty() && !url.is_empty() {
+            vec![EnrichRequest { ids, url }]
+        } else {
+            Vec::new()
+        };
+        Self { response, enrich }
+    }
+}
+
+/// 投递富化请求给侧车（`bm:enrich`）。失败只记日志 —— 富化是旁路增强。
+fn spawn_enrich(app: &AppHandle, ids: Vec<String>, url: String) {
+    if ids.is_empty() || url.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    let payload = vec![
+        Value::Array(ids.into_iter().map(Value::String).collect()),
+        Value::String(url),
+    ];
+    tauri::async_runtime::spawn(async move {
+        let bridge = app.state::<Bridge>();
+        if let Err(err) = bridge.call_sidecar("bm:enrich", payload).await {
+            eprintln!("[tauri] bm:enrich 失败（不影响主流程）: {err}");
+        }
+    });
 }
 
 /// 分发表本体：不依赖 `AppHandle` / `Bridge`，便于单测直接调用。
 ///
 /// **门控**：只有 `BM_RUST_DOMAINS` 接管对应域时才命中；未接管一律 `None`（转发侧车）。
 /// 默认开关 `none` → 全部不命中 → 与阶段一行为完全一致。
-#[allow(unused_variables)]
+///
+/// 生产路径走 `dispatch()`（它额外负责写盘后投递 `bm:enrich`）；本入口是
+/// 单测与 `bm_status` 诊断用的纯函数视图，故在 lib 构建里没有调用者。
+#[allow(dead_code, unused_variables)]
 pub fn dispatch_store(
     store: &Arc<Store>,
     channel: &str,
     args: &[Json],
 ) -> Option<Result<Json, String>> {
+    // 单测直接调这个入口：不触发富化（富化需要 AppHandle，且是旁路增强）。
+    dispatch_store_inner(store, channel, args).map(|result| result.response)
+}
+
+/// `dispatch_store` 的内部版本：保留 `WriteResult`，供 `dispatch()` 取富化请求。
+fn dispatch_store_inner(store: &Arc<Store>, channel: &str, args: &[Json]) -> Option<WriteResult> {
     match channel {
-        // T04：只读高频通道。返回值语义与 Node 侧 loadXxx() 一致
-        //（Store::get 内部已复刻 loadBookmarks/loadCategories/loadSettings 的归一化）。
-        "bm:list" => read_domain(store, Kind::Bookmarks),
-        "cat:list" => read_domain(store, Kind::Categories),
-        "settings:get" => read_domain(store, Kind::Settings),
+        "bm:list" => read_domain(store, Kind::Bookmarks).map(WriteResult::just),
+        "cat:list" => read_domain(store, Kind::Categories).map(WriteResult::just),
+        "settings:get" => read_domain(store, Kind::Settings).map(WriteResult::just),
         // dataDir 指针写在 settings.json 里：只有接管 settings 时，Rust 的目录视图
         // 才被保证与 Node 同步（Node 切换目录后会通过 store.setDataDir 同步过来）。
         "dataDir:get" => {
             if !store.owns(Kind::Settings) {
                 return None;
             }
-            Some(Ok(json!({
+            Some(WriteResult::just(Ok(json!({
                 "current": store.data_dir().to_string_lossy(),
                 "default": store.default_dir().to_string_lossy()
-            })))
+            }))))
         }
-        // T05-a：8 个纯写通道。处理器本身同步执行，且由 `owned_write` 持域事务锁
-        // 跨越「读 → 改 → 写」，故并发下不丢更新（Node 侧靠 withDomainTx 达到同等效果）。
-        "bm:save" => owned_write(store, Kind::Bookmarks, args, bm_save),
-        "bm:delete" => owned_write(store, Kind::Bookmarks, args, bm_delete),
-        "bm:deleteBatch" => owned_write(store, Kind::Bookmarks, args, bm_delete_batch),
-        "bm:recycleBatch" => owned_write(store, Kind::Bookmarks, args, bm_recycle_batch),
-        "bm:clearAll" => owned_write(store, Kind::Bookmarks, args, bm_clear_all),
-        "bm:reorder" => owned_write(store, Kind::Bookmarks, args, bm_reorder),
-        "bm:removeDuplicates" => owned_write(store, Kind::Bookmarks, args, bm_remove_duplicates),
-        "cat:save" => owned_write(store, Kind::Categories, args, cat_save),
-        // T05-b（带副作用的 4 个写通道）在此加分支。
+        "bm:save" => owned_write(store, Kind::Bookmarks, args, bm_save).map(WriteResult::just),
+        "bm:delete" => owned_write(store, Kind::Bookmarks, args, bm_delete).map(WriteResult::just),
+        "bm:deleteBatch" => owned_write(store, Kind::Bookmarks, args, bm_delete_batch).map(WriteResult::just),
+        "bm:recycleBatch" => owned_write(store, Kind::Bookmarks, args, bm_recycle_batch).map(WriteResult::just),
+        "bm:clearAll" => owned_write(store, Kind::Bookmarks, args, bm_clear_all).map(WriteResult::just),
+        "bm:reorder" => owned_write(store, Kind::Bookmarks, args, bm_reorder).map(WriteResult::just),
+        "bm:removeDuplicates" => owned_write(store, Kind::Bookmarks, args, bm_remove_duplicates).map(WriteResult::just),
+        "cat:save" => owned_write(store, Kind::Categories, args, cat_save).map(WriteResult::just),
+        "bm:add" => owned_write_enrich(store, Kind::Bookmarks, args, bm_add),
+        "bm:update" => owned_write_enrich(store, Kind::Bookmarks, args, bm_update),
+        "bm:updateBatch" => owned_write_enrich(store, Kind::Bookmarks, args, bm_update_batch),
         _ => None,
     }
 }
@@ -99,6 +167,27 @@ fn owned_write(
     args: &[Json],
     handler: fn(&Arc<Store>, &[Json]) -> Result<Json, String>,
 ) -> Option<Result<Json, String>> {
+    owned_write_core(store, kind, args, |s, a| WriteResult::just(handler(s, a)))
+        .map(|result| result.response)
+}
+
+/// 同上，但处理器可以回报富化请求（`bm:add` / `bm:update` / `bm:updateBatch`）。
+fn owned_write_enrich(
+    store: &Arc<Store>,
+    kind: Kind,
+    args: &[Json],
+    handler: fn(&Arc<Store>, &[Json]) -> WriteResult,
+) -> Option<WriteResult> {
+    owned_write_core(store, kind, args, handler)
+}
+
+/// 门控 + 域事务锁：所有写通道共用的最外层。
+fn owned_write_core(
+    store: &Arc<Store>,
+    kind: Kind,
+    args: &[Json],
+    handler: impl FnOnce(&Arc<Store>, &[Json]) -> WriteResult,
+) -> Option<WriteResult> {
     if !store.owns(kind) {
         return None;
     }
@@ -110,7 +199,7 @@ fn owned_write(
     // —— 与阶段二 B1 同一形状，而这次 Node 侧的 `withDomainTx` 已不在路径上，救不了。
     let _guard = match store.lock_domain(kind) {
         Ok(guard) => guard,
-        Err(err) => return Some(Ok(as_error_value(err))),
+        Err(err) => return Some(WriteResult::just(Ok(as_error_value(err)))),
     };
     Some(handler(store, args))
 }
@@ -506,6 +595,326 @@ fn bm_remove_duplicates(store: &Arc<Store>, _args: &[Json]) -> Result<Json, Stri
         return Ok(err_value);
     }
     Ok(json!({ "removed": removed, "kept": kept.len() }))
+}
+
+// ---------------------------------------------------------------------------
+// T05-b：3 个带富化编排的写通道
+// ---------------------------------------------------------------------------
+
+/// JS 真值判定（复刻 `bookmark.readStatus || undefined` 这类 `||` 语义）。
+fn js_truthy(value: Option<&Json>) -> bool {
+    match value {
+        None => false,
+        Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// 当前毫秒时间戳（与 `Date.now()` 同义）。
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// base36 字符集（`Math.random().toString(36)` 用的同一套）。
+const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// 复刻 `genId(prefix)` = `prefix-<Date.now()>-<Math.random().toString(36).slice(2,7)>`。
+///
+/// 随机数用「纳秒时钟 + 进程内自增序号」合成：不引入 rand 依赖，
+/// 且同一纳秒内并发调用也不会撞 id。
+fn gen_id(prefix: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut mixed = nanos.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(seq);
+    mixed ^= mixed >> 33;
+    mixed = mixed.wrapping_mul(0xff51afd7ed558ccd);
+    mixed ^= mixed >> 33;
+    let mut tail = String::with_capacity(5);
+    for _ in 0..5 {
+        tail.push(BASE36[(mixed % 36) as usize] as char);
+        mixed /= 36;
+    }
+    format!("{prefix}-{}-{tail}", now_millis())
+}
+
+/// `bm:update` / `bm:updateBatch` 的字段白名单 —— 与 ipc.js:112 的
+/// `BM_UPDATE_ALLOWED_FIELDS` 逐字一致（25 个，禁止覆盖 id / createdAt 等关键字段）。
+const BM_UPDATE_ALLOWED_FIELDS: [&str; 25] = [
+    "url", "title", "description", "categoryId", "manualCategoryId", "manualSet",
+    "autoCategorySuggested", "tags", "notes", "favicon", "previewHash",
+    "status", "statusCheckedAt", "geo", "whois", "pinned", "archived",
+    "recycled", "recycledAt", "readStatus", "openCount", "lastOpenedAt",
+    "addedAt", "order", "_isManual",
+];
+
+/// 按白名单过滤 patch（顺序与 JS 的 `Object.keys(patch)` 遍历一致）。
+fn filter_patch(patch: &Json) -> Json {
+    let mut out = serde_json::Map::new();
+    if let Value::Object(map) = patch {
+        for key in BM_UPDATE_ALLOWED_FIELDS {
+            if let Some(value) = map.get(key) {
+                out.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// `bm:add {bookmark}` → ipc.js:146。构造条目 → push → 写盘 → 返回该条目。
+fn bm_add(store: &Arc<Store>, args: &[Json]) -> WriteResult {
+    let bookmark = arg(args, 0);
+    // JS: !bookmark || !bookmark.url || !isValidHttpUrl(bookmark.url)
+    let url = match bookmark.get("url") {
+        Some(url) if bookmark.is_object() => url.clone(),
+        _ => {
+            return WriteResult::just(Ok(error_value("无效的 URL，仅允许 http/https 协议")));
+        }
+    };
+    if !is_valid_http_url(&url) {
+        return WriteResult::just(Ok(error_value("无效的 URL，仅允许 http/https 协议")));
+    }
+    let url_text = url.as_str().unwrap_or("").to_string();
+    let now = now_millis();
+    let mut map = serde_json::Map::new();
+    let mut put = |key: &str, value: Json| {
+        map.insert(key.to_string(), value);
+    };
+    put("id", json!(gen_id("bm")));
+    put("url", json!(url_text));
+    put(
+        "title",
+        bookmark
+            .get("title")
+            .filter(|v| js_truthy(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| json!(url_text)),
+    );
+    put(
+        "description",
+        bookmark.get("description").filter(|v| js_truthy(Some(v))).cloned().unwrap_or_else(|| json!("")),
+    );
+    let category = bookmark.get("categoryId").filter(|v| js_truthy(Some(v))).cloned().unwrap_or(Value::Null);
+    put("categoryId", category.clone());
+    put("manualCategoryId", category);
+    put("manualSet", json!(js_truthy(bookmark.get("manualSet"))));
+    put("autoCategorySuggested", Value::Null);
+    put(
+        "tags",
+        bookmark.get("tags").filter(|v| js_truthy(Some(v))).cloned().unwrap_or_else(|| json!([])),
+    );
+    put(
+        "notes",
+        bookmark.get("notes").filter(|v| js_truthy(Some(v))).cloned().unwrap_or_else(|| json!("")),
+    );
+    put("favicon", Value::Null);
+    put("previewHash", Value::Null);
+    put("status", json!("unknown"));
+    put("statusCheckedAt", Value::Null);
+    put("geo", Value::Null);
+    put("whois", Value::Null);
+    put("pinned", json!(js_truthy(bookmark.get("pinned"))));
+    put("archived", json!(false));
+    put("recycled", json!(false));
+    put("recycledAt", Value::Null);
+    // ⚠️ JS 是 `bookmark.readStatus || undefined`：值为假（null/''/0/false）时该键
+    // 被 JSON.stringify 丢掉，**键不存在**。写成 null 就与 Node 分叉了。
+    if js_truthy(bookmark.get("readStatus")) {
+        put("readStatus", bookmark.get("readStatus").cloned().unwrap_or(Value::Null));
+    }
+    put("openCount", json!(0));
+    put("lastOpenedAt", Value::Null);
+    put("createdAt", json!(now));
+    put("addedAt", json!(now));
+    let item = Value::Object(map);
+
+    let current = match read_json_or_error(store, Kind::Bookmarks) {
+        Ok(value) => value,
+        Err(err_value) => return WriteResult::just(Ok(err_value)),
+    };
+    let mut list = current.as_array().cloned().unwrap_or_default();
+    list.push(item.clone());
+    if let Err(err_value) = write_or_error(store, Kind::Bookmarks, Value::Array(list)) {
+        return WriteResult::just(Ok(err_value));
+    }
+    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    WriteResult::with_enrich(Ok(item), vec![id], url_text)
+}
+
+/// `bm:update {id, patch}` → ipc.js:209。白名单过滤后合并，URL 变化时回报富化。
+fn bm_update(store: &Arc<Store>, args: &[Json]) -> WriteResult {
+    let id = arg(args, 0);
+    let patch = arg(args, 1);
+    if !is_valid_id(&id) || !patch.is_object() {
+        return WriteResult::just(Ok(error_value("书签更新数据无效")));
+    }
+    if let Some(url) = patch.get("url") {
+        if !is_valid_http_url(url) {
+            return WriteResult::just(Ok(error_value("无效的 URL，仅允许 http/https 协议")));
+        }
+    }
+    let current = match read_json_or_error(store, Kind::Bookmarks) {
+        Ok(value) => value,
+        Err(err_value) => return WriteResult::just(Ok(err_value)),
+    };
+    let mut list = current.as_array().cloned().unwrap_or_default();
+    let id_text = id.as_str().unwrap_or("").to_string();
+    let index = match list.iter().position(|item| item.get("id") == Some(&id)) {
+        Some(index) => index,
+        None => return WriteResult::just(Ok(Value::Null)), // JS: 找不到返回 null
+    };
+
+    let clean = filter_patch(&patch);
+    let is_manual = js_truthy(clean.get("_isManual"));
+    let safe_patch = match &clean {
+        Value::Object(map) => {
+            let mut m = map.clone();
+            m.remove("_isManual");
+            Value::Object(m)
+        }
+        other => other.clone(),
+    };
+    let old_url = list[index].get("url").cloned().unwrap_or(Value::Null);
+    let new_url = safe_patch.get("url").cloned();
+    // JS: safePatch.url && safePatch.url !== list[idx].url
+    let url_changed = js_truthy(new_url.as_ref()) && new_url.as_ref() != Some(&old_url);
+
+    let mut merged = spread_merge(list[index].clone(), safe_patch);
+    if let Value::Object(map) = &mut merged {
+        map.insert("updatedAt".to_string(), json!(now_millis()));
+        // 改动 categoryId 且明确是手动操作 → 记录 manual
+        if safe_patch_has_category_id(&clean) && is_manual {
+            let category = patch.get("categoryId").cloned().unwrap_or(Value::Null);
+            map.insert("manualCategoryId".to_string(), category);
+            map.insert("manualSet".to_string(), json!(true));
+        }
+    }
+    list[index] = merged.clone();
+    if let Err(err_value) = write_or_error(store, Kind::Bookmarks, Value::Array(list)) {
+        return WriteResult::just(Ok(err_value));
+    }
+    let enrich_url = if url_changed {
+        new_url.and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    WriteResult::with_enrich(Ok(merged), vec![id_text], enrich_url)
+}
+
+/// `safePatch.categoryId !== undefined`（ipc.js:278 / :318）。
+///
+/// ⚠️ JS 里 `null !== undefined` 为**真**，所以 `categoryId: null` 也算「显式改动了分类」，
+/// 会连带写 `manualCategoryId / manualSet`。写成「存在且非 null」就与 Node 分叉了。
+/// 至于 `undefined`：JSON 线上不存在该值（`JSON.stringify` 会丢掉值为 undefined 的键），
+/// 因此「键存在」在此处即等价于 JS 的 `!== undefined`。
+fn safe_patch_has_category_id(clean: &Json) -> bool {
+    clean.get("categoryId").is_some()
+}
+
+/// `bm:updateBatch {items}` → ipc.js:265。逐项白名单合并，按 url 分组回报富化。
+fn bm_update_batch(store: &Arc<Store>, args: &[Json]) -> WriteResult {
+    let items = arg(args, 0);
+    let list_arg = match items.as_array() {
+        Some(list) => list,
+        None => {
+            return WriteResult::just(Ok(json!({ "error": "批量更新数据无效", "count": 0 })));
+        }
+    };
+    if list_arg.is_empty() {
+        return WriteResult::just(Ok(json!({ "error": "批量更新数据无效", "count": 0 })));
+    }
+    if list_arg.len() > 5000 {
+        return WriteResult::just(Ok(json!({ "error": "单次批量更新不能超过 5000 条", "count": 0 })));
+    }
+    let current = match read_json_or_error(store, Kind::Bookmarks) {
+        Ok(value) => value,
+        Err(err_value) => return WriteResult::just(Ok(err_value)),
+    };
+    let mut list = current.as_array().cloned().unwrap_or_default();
+    let mut count: usize = 0;
+    // url → 变更条目的 id（JS 侧是按 url 反查条目，Rust 侧写盘时已知 id，更精确）
+    let mut by_url: HashMap<String, Vec<String>> = HashMap::new();
+
+    for entry in list_arg {
+        if !entry.is_object() {
+            continue;
+        }
+        let id = match entry.get("id") {
+            Some(id) => id.clone(),
+            None => continue,
+        };
+        let data = match entry.get("data") {
+            Some(data) => data.clone(),
+            None => continue,
+        };
+        if !is_valid_id(&id) || !data.is_object() {
+            continue;
+        }
+        let id_text = id.as_str().unwrap_or("").to_string();
+        let index = match list.iter().position(|item| item.get("id") == Some(&id)) {
+            Some(index) => index,
+            None => continue,
+        };
+        let clean = filter_patch(&data);
+        let is_manual = js_truthy(clean.get("_isManual"));
+        let safe_patch = match &clean {
+            Value::Object(map) => {
+                let mut m = map.clone();
+                m.remove("_isManual");
+                Value::Object(m)
+            }
+            other => other.clone(),
+        };
+        // urlChanged 先算，随后才做「非法 url → 跳过本项」判定（与 JS 顺序一致）
+        let old_url = list[index].get("url").cloned().unwrap_or(Value::Null);
+        let new_url = safe_patch.get("url").cloned();
+        let url_changed = js_truthy(new_url.as_ref()) && new_url.as_ref() != Some(&old_url);
+        if let Some(url) = safe_patch.get("url") {
+            if !is_valid_http_url(url) {
+                continue;
+            }
+        }
+
+        let mut merged = spread_merge(list[index].clone(), safe_patch);
+        if let Value::Object(map) = &mut merged {
+            map.insert("updatedAt".to_string(), json!(now_millis()));
+            if safe_patch_has_category_id(&clean) && is_manual {
+                let category = data.get("categoryId").cloned().unwrap_or(Value::Null);
+                map.insert("manualCategoryId".to_string(), category);
+                map.insert("manualSet".to_string(), json!(true));
+            }
+        }
+        list[index] = merged;
+        if url_changed {
+            if let Some(url_text) = new_url.and_then(|v| v.as_str().map(|s| s.to_string())) {
+                by_url.entry(url_text).or_default().push(id_text);
+            }
+        }
+        count += 1;
+    }
+
+    if count > 0 {
+        if let Err(err_value) = write_or_error(store, Kind::Bookmarks, Value::Array(list)) {
+            return WriteResult::just(Ok(err_value));
+        }
+    }
+    let enrich: Vec<EnrichRequest> = by_url
+        .into_iter()
+        .map(|(url, ids)| EnrichRequest { ids, url })
+        .collect();
+    WriteResult {
+        response: Ok(json!({ "count": count })),
+        enrich,
+    }
 }
 
 /// `cat:save {cats}` → ipc.js:409。原样写盘（不归一化，与 `saveCategories` 一致）。
@@ -1494,6 +1903,787 @@ mod tests {
         // 能被 serde 当普通字符串原样落盘
         let round: Json = serde_json::from_str(&serde_json::to_string(&Value::String(now_iso())).unwrap()).unwrap();
         assert!(round.is_string(), "时间戳必须作为字符串往返：{round}");
+    }
+
+    // -----------------------------------------------------------------------
+    // T05-b：3 个带富化编排的通道（bm:add / bm:update / bm:updateBatch）
+    // -----------------------------------------------------------------------
+
+    /// 抹掉「每次运行必然不同」的字段：随机 id 与 `Date.now()` 时刻。
+    ///
+    /// `bm:add` 返回的新条目带 `genId()` 随机 id 与 `createdAt/addedAt` 时间戳，
+    /// `bm:update*` 带 `updatedAt`。这些值两侧不可能相等，逐字段比对必须先抹平；
+    /// 它们本身的**类型与形状**由 `t05b_bm_add_item_structure_matches_node` 单独钉住。
+    fn mask_volatile(value: &mut Json) {
+        const VOLATILE: [&str; 4] = ["id", "createdAt", "addedAt", "updatedAt"];
+        match value {
+            Value::Object(map) => {
+                for key in VOLATILE {
+                    if map.contains_key(key) {
+                        map.insert(key.to_string(), Value::String(format!("<{key}>")));
+                    }
+                }
+                for v in map.values_mut() {
+                    mask_volatile(v);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    mask_volatile(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 对象的键集合（排序后）—— 用于「结构一致」而非「值一致」的断言。
+    fn key_set(value: &Json) -> Vec<String> {
+        let mut keys: Vec<String> = match value {
+            Value::Object(map) => map.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        keys.sort();
+        keys
+    }
+
+    /// 三个富化通道的双侧比对：返回值 + 落盘（抹平易变字段后）+ 磁盘==缓存。
+    #[allow(clippy::too_many_arguments)]
+    fn compare_vol(
+        failures: &mut Vec<String>,
+        host: &Host,
+        dir: &Path,
+        label: &str,
+        channel: &str,
+        args: Vec<Json>,
+        seeds: &[(&str, Json)],
+        read_back: &str,
+    ) {
+        let r = rust_side(dir, channel, args.clone(), seeds, read_back);
+        let n = node_side(host, dir, channel, args, seeds, read_back);
+        let mut rr = r.result.clone();
+        let mut nn = n.result.clone();
+        let mut rd = r.disk.clone();
+        let mut nd = n.disk.clone();
+        let mut rc = r.cache.clone();
+        mask_volatile(&mut rr);
+        mask_volatile(&mut nn);
+        mask_volatile(&mut rd);
+        mask_volatile(&mut nd);
+        mask_volatile(&mut rc);
+
+        let result_same = rr == nn;
+        let disk_same = rd == nd;
+        let node_text = if result_same {
+            "同上".to_string()
+        } else {
+            truncate(&nn)
+        };
+        eprintln!(
+            "  {} {:<34} 返回 Rust={} Node={} | 落盘 {}",
+            if result_same && disk_same { "✓" } else { "✗" },
+            label,
+            truncate(&rr),
+            node_text,
+            if disk_same { "一致" } else { "不一致" }
+        );
+        if !result_same {
+            failures.push(format!(
+                "  ✗ {label} 返回值\n     Rust: {}\n     Node: {}",
+                truncate(&rr),
+                truncate(&nn)
+            ));
+        }
+        if !disk_same {
+            failures.push(format!(
+                "  ✗ {label} 落盘\n     Rust: {}\n     Node: {}",
+                truncate(&rd),
+                truncate(&nd)
+            ));
+        }
+        if rd != rc {
+            failures.push(format!(
+                "  ✗ {label} 磁盘 != Rust 缓存\n     disk : {}\n     cache: {}",
+                truncate(&rd),
+                truncate(&rc)
+            ));
+        }
+    }
+
+    /// 三个富化通道 × 正常路径：与真实侧车逐字段比对返回值与落盘。
+    ///
+    /// 与 T05-a 的差别：`bm:add` / `bm:update` / `bm:updateBatch` 在 Node 侧
+    /// 会 fire-and-forget 地触发富化（`setImmediate(runEnrich)`）。富化是旁路增强，
+    /// 走的是字段级 `store.patch`，不影响本通道的返回值与本次落盘，故这里只比对
+    /// 「同步可见」的返回值与磁盘内容；富化本身由 `t05b_enrich_channel_registered`
+    /// 与生产路径用例覆盖。
+    #[test]
+    fn t05b_enrich_channels_match_node() {
+        let dir = temp_dir("t05b-diff");
+        let seed = seed_bookmarks();
+        write_seed(&dir, "bookmarks.json", &seed);
+        let host: Host = crate::qa_e2e::start(OWNED, &dir);
+        let bm_seed: Vec<(&str, Json)> = vec![("bookmarks.json", seed)];
+        let mut failures: Vec<String> = Vec::new();
+
+        // ---- bm:add ----
+        compare_vol(
+            &mut failures, &host, &dir, "bm:add 全字段", "bm:add",
+            vec![json!({
+                "url": "https://example.com/add-full",
+                "title": "新书签",
+                "description": "说明",
+                "categoryId": "cat-dev",
+                "manualSet": true,
+                "tags": ["x", "y"],
+                "notes": "备注",
+                "pinned": true,
+                "readStatus": "read"
+            })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:add 仅 url（默认兜底）", "bm:add",
+            vec![json!({ "url": "https://example.com/add-min" })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:add 空标题走 url 兜底", "bm:add",
+            vec![json!({ "url": "https://example.com/add-empty", "title": "", "description": null })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:add 非法 url", "bm:add",
+            vec![json!({ "url": "javascript:alert(1)" })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:add 非对象入参", "bm:add",
+            vec![json!("https://example.com/x")],
+            &bm_seed, "bookmarks.json",
+        );
+
+        // ---- bm:update ----
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 改标题（url 不变）", "bm:update",
+            vec![json!("bm-3"), json!({ "title": "改后", "tags": ["t1"] })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 改 url（触发富化）", "bm:update",
+            vec![json!("bm-4"), json!({ "url": "https://example.com/changed" })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 手动改分类", "bm:update",
+            vec![json!("bm-5"), json!({ "categoryId": "cat-x", "_isManual": true })],
+            &bm_seed, "bookmarks.json",
+        );
+        // categoryId 为 null + _isManual：JS 的 `null !== undefined` 为真 → 仍写 manual*
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 分类置空+手动", "bm:update",
+            vec![json!("bm-6"), json!({ "categoryId": null, "_isManual": true })],
+            &bm_seed, "bookmarks.json",
+        );
+        // 无 _isManual → 只改 categoryId，不动 manual*
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 改分类非手动", "bm:update",
+            vec![json!("bm-7"), json!({ "categoryId": "cat-x" })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 非法 url", "bm:update",
+            vec![json!("bm-8"), json!({ "url": "ftp://x.com/a" })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 不存在的 id", "bm:update",
+            vec![json!("no-such"), json!({ "title": "x" })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update 非法 id", "bm:update",
+            vec![json!(""), json!({ "title": "x" })],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:update patch 非对象", "bm:update",
+            vec![json!("bm-9"), json!("不是对象")],
+            &bm_seed, "bookmarks.json",
+        );
+
+        // ---- bm:updateBatch ----
+        compare_vol(
+            &mut failures, &host, &dir, "bm:updateBatch 三条混合", "bm:updateBatch",
+            vec![json!([
+                { "id": "bm-10", "data": { "title": "批量改" } },
+                { "id": "bm-11", "data": { "url": "https://example.com/batch" } },
+                { "id": "no-such", "data": { "title": "找不到" } }
+            ])],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:updateBatch 手动改分类", "bm:updateBatch",
+            vec![json!([
+                { "id": "bm-12", "data": { "categoryId": "cat-x", "_isManual": true } }
+            ])],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:updateBatch 空数组", "bm:updateBatch",
+            vec![json!([])],
+            &bm_seed, "bookmarks.json",
+        );
+        compare_vol(
+            &mut failures, &host, &dir, "bm:updateBatch 非数组", "bm:updateBatch",
+            vec![json!("nope")],
+            &bm_seed, "bookmarks.json",
+        );
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            failures.is_empty(),
+            "T05-b 富化通道与 Node 不等价（{} 处）：\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// `bm:add` 的条目结构必须与 Node 逐键一致 —— 尤其是 `readStatus` 的**缺失**。
+    ///
+    /// JS 写的是 `readStatus: bookmark.readStatus || undefined`：值为假时该键
+    /// 被 `JSON.stringify` 丢掉，**键根本不存在**。若 Rust 写成 `null`，
+    /// 键集合就多出一个键，前端 `if ('readStatus' in bm)` 之类的判定会分叉。
+    #[test]
+    fn t05b_bm_add_item_structure_matches_node() {
+        let dir = temp_dir("t05b-keyset");
+        write_seed(&dir, "bookmarks.json", &json!([]));
+        let host: Host = crate::qa_e2e::start(OWNED, &dir);
+        let seeds: Vec<(&str, Json)> = vec![("bookmarks.json", json!([]))];
+        let mut failures: Vec<String> = Vec::new();
+
+        // 真值 / 假值 / 缺失 全覆盖：`||` 的语义差异只在假值分支暴露。
+        let variants: Vec<(&str, Json)> = vec![
+            ("readStatus 字符串", json!({ "readStatus": "read" })),
+            ("readStatus 空串", json!({ "readStatus": "" })),
+            ("readStatus null", json!({ "readStatus": null })),
+            ("readStatus 0", json!({ "readStatus": 0 })),
+            ("readStatus false", json!({ "readStatus": false })),
+            ("readStatus 对象（真值）", json!({ "readStatus": { "a": 1 } })),
+            ("readStatus 缺失", json!({})),
+            ("title 空串（兜底）", json!({ "title": "" })),
+            ("tags 空数组（假值→[]）", json!({ "tags": [] })),
+            ("pinned false", json!({ "pinned": false })),
+            ("categoryId 空串", json!({ "categoryId": "" })),
+        ];
+
+        for (label, extra) in variants {
+            let mut payload = json!({ "url": "https://example.com/ks" });
+            if let Value::Object(dst) = &mut payload {
+                if let Value::Object(src) = &extra {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let r = rust_side(&dir, "bm:add", vec![payload.clone()], &seeds, "bookmarks.json").result;
+            let n = host.ask("bm:add", vec![payload.clone()])["result"].clone();
+
+            let rk = key_set(&r);
+            let nk = key_set(&n);
+            let has = |v: &Json| v.get("readStatus").is_some();
+            let same_keys = rk == nk;
+            let same_presence = has(&r) == has(&n);
+            // 期望：readStatus 真值 → 存在；假值或缺省 → 不存在
+            let expected = js_truthy(payload.get("readStatus"));
+            let correct = has(&r) == expected;
+
+            eprintln!(
+                "  {} {:<22} 键数 Rust={} Node={} | readStatus Rust={} Node={} 期望={}",
+                if same_keys && same_presence && correct { "✓" } else { "✗" },
+                label,
+                rk.len(),
+                nk.len(),
+                has(&r),
+                has(&n),
+                expected
+            );
+            if !same_keys {
+                failures.push(format!(
+                    "  ✗ {label} 键集合不一致\n     Rust: {rk:?}\n     Node: {nk:?}"
+                ));
+            }
+            if !same_presence {
+                failures.push(format!(
+                    "  ✗ {label} readStatus 存在性不一致：Rust={} Node={}",
+                    has(&r),
+                    has(&n)
+                ));
+            }
+            if !correct {
+                failures.push(format!(
+                    "  ✗ {label} readStatus 存在性应为 {expected}（JS `|| undefined` 语义），实际 {}",
+                    has(&r)
+                ));
+            }
+        }
+
+        // id 形状必须与 genId 同构：`bm-<13 位毫秒>-<5 位 base36>`
+        let added = rust_side(
+            &dir,
+            "bm:add",
+            vec![json!({ "url": "https://example.com/id-shape" })],
+            &seeds,
+            "bookmarks.json",
+        )
+        .result;
+        let id = added.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.len(), 3, "id 应为 bm-<ms>-<rand> 三段，实际 {id}");
+        assert_eq!(parts[0], "bm", "id 前缀应为 bm，实际 {id}");
+        assert_eq!(parts[1].len(), 13, "中段应为 13 位毫秒时间戳，实际 {id}");
+        assert!(
+            parts[1].chars().all(|c| c.is_ascii_digit()),
+            "中段应全为数字，实际 {id}"
+        );
+        assert_eq!(parts[2].len(), 5, "尾段应为 5 位 base36，实际 {id}");
+        assert!(
+            parts[2]
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()),
+            "尾段应为 base36 小写，实际 {id}"
+        );
+        // createdAt / addedAt 必须是 u64 毫秒（不是 ISO 字符串）
+        for key in ["createdAt", "addedAt"] {
+            assert!(
+                added.get(key).and_then(|v| v.as_u64()).is_some(),
+                "{key} 应为 u64 毫秒时间戳，实际 {}",
+                truncate(&added)
+            );
+        }
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// 字段白名单：`bm:update` / `bm:updateBatch` 必须逐字丢弃非白名单键。
+    ///
+    /// 白名单的作用是不让前端覆盖 `id` / `createdAt` 这类关键字段；漏一个键
+    /// 就是「批量移动分类把 createdAt 也改了」这类静默数据损坏。
+    #[test]
+    fn t05b_update_whitelist_matches_node() {
+        let dir = temp_dir("t05b-whitelist");
+        let seed = seed_bookmarks();
+        write_seed(&dir, "bookmarks.json", &seed);
+        let host: Host = crate::qa_e2e::start(OWNED, &dir);
+        let bm_seed: Vec<(&str, Json)> = vec![("bookmarks.json", seed)];
+        let mut failures: Vec<String> = Vec::new();
+
+        // patch 里混入：白名单内(title/tags/pinned/favicon/previewHash/status/geo/whois/
+        // order/openCount/lastOpenedAt/recycled/recycledAt/addedAt/notes/description/
+        // manualCategoryId/manualSet/autoCategorySuggested/url/statusCheckedAt/readStatus/
+        // _isManual) + 白名单外(id/createdAt/updatedAt 之外的自定义键)
+        let patch = json!({
+            "title": "白名单内",
+            "id": "hacked-id",
+            "createdAt": 1,
+            "evilField": "不该落盘",
+            "categoryId": "cat-x",
+            "manualCategoryId": "cat-y",
+            "manualSet": true,
+            "autoCategorySuggested": "cat-z",
+            "tags": ["w"],
+            "notes": "n",
+            "favicon": "f.png",
+            "previewHash": "h",
+            "status": "ok",
+            "statusCheckedAt": 2,
+            "geo": { "country": "US" },
+            "whois": { "registrar": "R" },
+            "pinned": true,
+            "archived": true,
+            "recycled": true,
+            "recycledAt": "2024-01-01T00:00:00.000Z",
+            "readStatus": "read",
+            "openCount": 9,
+            "lastOpenedAt": 3,
+            "addedAt": 4,
+            "order": 7,
+            "description": "d"
+        });
+
+        let r = rust_side(&dir, "bm:update", vec![json!("bm-0"), patch.clone()], &bm_seed, "bookmarks.json");
+        let n = node_side(&host, &dir, "bm:update", vec![json!("bm-0"), patch.clone()], &bm_seed, "bookmarks.json");
+
+        let mut rr = r.result.clone();
+        let mut nn = n.result.clone();
+        let mut rd = r.disk.clone();
+        let mut nd = n.disk.clone();
+        mask_volatile(&mut rr);
+        mask_volatile(&mut nn);
+        mask_volatile(&mut rd);
+        mask_volatile(&mut nd);
+
+        eprintln!("  Rust 返回 {}", truncate(&rr));
+        eprintln!("  Node 返回 {}", truncate(&nn));
+
+        if rr != nn {
+            failures.push(format!(
+                "  ✗ bm:update 白名单过滤后返回值不一致\n     Rust: {}\n     Node: {}",
+                truncate(&rr),
+                truncate(&nn)
+            ));
+        }
+        if rd != nd {
+            failures.push(format!(
+                "  ✗ bm:update 白名单过滤后落盘不一致\n     Rust: {}\n     Node: {}",
+                truncate(&rd),
+                truncate(&nd)
+            ));
+        }
+        // 关键字段必须原样保留
+        assert_eq!(
+            r.result.get("id"),
+            Some(&json!("bm-0")),
+            "id 不得被 patch 覆盖，实际 {}",
+            truncate(&r.result)
+        );
+        assert_eq!(
+            r.result.get("createdAt"),
+            Some(&json!(BIG)),
+            "createdAt 不得被 patch 覆盖，实际 {}",
+            truncate(&r.result)
+        );
+        assert!(
+            r.result.get("evilField").is_none(),
+            "非白名单字段不得落盘，实际 {}",
+            truncate(&r.result)
+        );
+
+        // 同一份 patch 走 bm:updateBatch，结论必须一致
+        let batch = json!([{ "id": "bm-1", "data": patch }]);
+        let rb = rust_side(&dir, "bm:updateBatch", vec![batch.clone()], &bm_seed, "bookmarks.json");
+        let nb = node_side(&host, &dir, "bm:updateBatch", vec![batch], &bm_seed, "bookmarks.json");
+        let mut rbr = rb.result.clone();
+        let mut nbr = nb.result.clone();
+        let mut rbd = rb.disk.clone();
+        let mut nbd = nb.disk.clone();
+        mask_volatile(&mut rbr);
+        mask_volatile(&mut nbr);
+        mask_volatile(&mut rbd);
+        mask_volatile(&mut nbd);
+        if rbr != nbr {
+            failures.push(format!(
+                "  ✗ bm:updateBatch 返回值不一致\n     Rust: {}\n     Node: {}",
+                truncate(&rbr),
+                truncate(&nbr)
+            ));
+        }
+        if rbd != nbd {
+            failures.push(format!(
+                "  ✗ bm:updateBatch 落盘不一致\n     Rust: {}\n     Node: {}",
+                truncate(&rbd),
+                truncate(&nbd)
+            ));
+        }
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `bm:updateBatch` 遇到非法 url 的项必须**跳过该项**、其余照常应用。
+    ///
+    /// 与 `bm:update` 不同：单条 update 的非法 url 是整请求 `{error}`，
+    /// 批量是静默跳过 —— 混用会表现为「批量移动分类时合法项也没生效」。
+    #[test]
+    fn t05b_update_batch_invalid_url_is_skipped() {
+        let dir = temp_dir("t05b-skip");
+        let seed = seed_bookmarks();
+        write_seed(&dir, "bookmarks.json", &seed);
+        let host: Host = crate::qa_e2e::start(OWNED, &dir);
+        let bm_seed: Vec<(&str, Json)> = vec![("bookmarks.json", seed)];
+
+        let items = json!([
+            { "id": "bm-0", "data": { "url": "javascript:alert(1)", "title": "非法" } },
+            { "id": "bm-1", "data": { "title": "合法改标题" } },
+            { "id": "bm-2", "data": { "url": "https://example.com/ok" } },
+            { "id": "bm-3", "data": { "url": "not a url", "title": "也非法" } }
+        ]);
+
+        let r = rust_side(&dir, "bm:updateBatch", vec![items.clone()], &bm_seed, "bookmarks.json");
+        let n = node_side(&host, &dir, "bm:updateBatch", vec![items], &bm_seed, "bookmarks.json");
+
+        eprintln!("  Rust 返回 {} / Node 返回 {}", truncate(&r.result), truncate(&n.result));
+        assert_eq!(r.result, n.result, "返回值必须与 Node 一致");
+        assert_eq!(r.result, json!({ "count": 2 }), "只有两条合法项应被计入，实际 {}", truncate(&r.result));
+
+        let by_id = |value: &Json, id: &str| -> Json {
+            value
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x.get("id") == Some(&json!(id))))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        for (id, key) in [("bm-0", "url"), ("bm-1", "title"), ("bm-2", "url"), ("bm-3", "url")] {
+            assert_eq!(
+                by_id(&r.disk, id).get(key),
+                by_id(&n.disk, id).get(key),
+                "{id}.{key} 落盘不一致（Rust {} / Node {}）",
+                truncate(&r.disk),
+                truncate(&n.disk)
+            );
+        }
+        // 被跳过的项：url 保持原值，且**不**被写成非法值
+        assert_eq!(
+            by_id(&r.disk, "bm-0").get("url"),
+            Some(&json!("https://example.com/0")),
+            "非法 url 的项必须原样跳过，实际 {}",
+            truncate(&by_id(&r.disk, "bm-0"))
+        );
+        assert_eq!(
+            by_id(&r.disk, "bm-0").get("title"),
+            Some(&json!("示例 0")),
+            "被跳过的项连合法字段也不得应用，实际 {}",
+            truncate(&by_id(&r.disk, "bm-0"))
+        );
+        assert_eq!(
+            by_id(&r.disk, "bm-2").get("url"),
+            Some(&json!("https://example.com/ok")),
+            "合法项必须生效，实际 {}",
+            truncate(&by_id(&r.disk, "bm-2"))
+        );
+        // INV-2：磁盘 == Rust 缓存。必须用 `rust_side` 当时那份缓存 ——
+        // 下一步 `node_side` 会把磁盘改写成 Node 的输出，此刻再 new 一个 Store
+        // 读到的就是 Node 的结果，断言会假失败。
+        assert_eq!(r.disk, r.cache, "落盘与 Rust 缓存必须一致");
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发护栏：20 线程并发 `bm:add` → 落盘 20 条，一条不丢。
+    ///
+    /// 这是 T05-a 那条丢更新 bug 的回归护栏（当时 20 并发 `bm:delete` 只生效 1 次）。
+    /// 「处理器是同步的」不等于「复合操作是原子的」：`bm_call` 是 async 命令，
+    /// 并发 invoke 会被并行调度，读-改-写中间那段是裸的，必须靠域事务锁兜住。
+    #[test]
+    fn t05b_concurrent_add_keeps_every_write() {
+        let _guard = crate::models::test_env_lock();
+        let dir = temp_dir("t05b-conc-add");
+        std::env::set_var("BM_USER_DATA", &dir);
+        write_seed(&dir, "bookmarks.json", &json!([]));
+
+        let store = new_store();
+        let handles: Vec<_> = (0..20)
+            .map(|i| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    dispatch_store(
+                        &store,
+                        "bm:add",
+                        &[json!({
+                            "url": format!("https://example.com/conc-{i}"),
+                            "title": format!("并发 {i}")
+                        })],
+                    )
+                })
+            })
+            .collect();
+
+        let mut added: usize = 0;
+        let mut ids: Vec<String> = Vec::new();
+        for handle in handles {
+            match handle.join().expect("线程 panic") {
+                Some(Ok(item)) => {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        added += 1;
+                        ids.push(id.to_string());
+                    }
+                }
+                other => panic!("bm:add 并发返回非预期 {other:?}"),
+            }
+        }
+        assert_eq!(added, 20, "20 次并发 bm:add 必须全部成功，实际 {added}");
+        let unique: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(unique.len(), 20, "并发生成的 id 不得重复：{ids:?}");
+
+        let disk = read_file(&dir, "bookmarks.json");
+        assert_eq!(
+            disk.as_array().map(|a| a.len()),
+            Some(20),
+            "落盘必须是 20 条（丢更新会少于 20），实际 {}",
+            truncate(&disk)
+        );
+        let titles: HashSet<String> = disk
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .collect();
+        for i in 0..20 {
+            assert!(
+                titles.contains(&format!("并发 {i}")),
+                "并发第 {i} 条丢失（落盘只剩 {} 条）",
+                titles.len()
+            );
+        }
+        // INV-2：磁盘 == 缓存
+        let cache = store.get(Kind::Bookmarks).expect("读缓存失败");
+        assert_eq!(disk, cache, "落盘与 Rust 缓存必须一致");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发护栏（`bm:update` 版）：20 线程各改一条 → 20 条改动全部生效。
+    ///
+    /// 与 `bm:add` 版互补：`bm:update` 是「读全量 → 改一条 → 写全量」，
+    /// 无锁时后写的会用旧快照覆盖前面 19 条的改动。
+    #[test]
+    fn t05b_concurrent_update_keeps_every_write() {
+        let _guard = crate::models::test_env_lock();
+        let dir = temp_dir("t05b-conc-upd");
+        std::env::set_var("BM_USER_DATA", &dir);
+        let seed = seed_bookmarks();
+        write_seed(&dir, "bookmarks.json", &seed);
+
+        let store = new_store();
+        let handles: Vec<_> = (0..20)
+            .map(|i| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    dispatch_store(
+                        &store,
+                        "bm:update",
+                        &[
+                            json!(format!("bm-{i}")),
+                            json!({ "title": format!("并发改 {i}") }),
+                        ],
+                    )
+                })
+            })
+            .collect();
+
+        let mut applied: usize = 0;
+        for handle in handles {
+            match handle.join().expect("线程 panic") {
+                Some(Ok(item)) => {
+                    if item.get("title").is_some() {
+                        applied += 1;
+                    }
+                }
+                other => panic!("bm:update 并发返回非预期 {other:?}"),
+            }
+        }
+        assert_eq!(applied, 20, "20 次并发 bm:update 必须全部命中，实际 {applied}");
+
+        let disk = read_file(&dir, "bookmarks.json");
+        let titles: HashSet<String> = disk
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .collect();
+        for i in 0..20 {
+            assert!(
+                titles.contains(&format!("并发改 {i}")),
+                "并发第 {i} 条更新丢失（落盘里没有该标题）"
+            );
+        }
+        // 未参与并发的第 21 条必须原样保留（证明不是整域被覆盖成旧快照）
+        assert!(
+            titles.contains("示例 20"),
+            "未改动的条目不得被并发写覆盖，实际标题集合 {} 个",
+            titles.len()
+        );
+        let cache = store.get(Kind::Bookmarks).expect("读缓存失败");
+        assert_eq!(disk, cache, "落盘与 Rust 缓存必须一致");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `bm:enrich` 必须已注册进侧车（否则 Rust 投递的富化请求会被回
+    /// 「未注册的 IPC 通道」），同时把 11 个已接管通道一并钉住。
+    #[test]
+    fn t05b_enrich_channel_registered() {
+        let dir = temp_dir("t05b-channels");
+        write_seed(&dir, "bookmarks.json", &json!([]));
+        let host: Host = crate::qa_e2e::start(OWNED, &dir);
+        let channels: Vec<String> = host.channels().to_vec();
+        eprintln!("  侧车上报通道数 = {}", channels.len());
+
+        assert!(
+            channels.iter().any(|c| c == "bm:enrich"),
+            "bm:enrich 必须注册（Rust 写盘后会投递它），实际 {} 个通道里没有",
+            channels.len()
+        );
+        // 11 个已接管通道必须都在（Rust 未接管时会转发到这些同名通道）
+        for channel in [
+            "bm:save", "bm:delete", "bm:deleteBatch", "bm:recycleBatch", "bm:clearAll",
+            "bm:reorder", "bm:removeDuplicates", "cat:save",
+            "bm:add", "bm:update", "bm:updateBatch",
+        ] {
+            assert!(
+                channels.iter().any(|c| c == channel),
+                "{channel} 必须注册（未接管时前端请求会转发到它）"
+            );
+        }
+        // 未注册的通道必须被明确拒绝（反证上面的断言不是恒真）
+        let miss = host.ask("__no_such_channel__", vec![]);
+        assert_eq!(miss.get("ok"), Some(&json!(false)), "未知通道必须回 ok:false，实际 {miss}");
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `none` 对照：3 个富化通道必须全部返回 `None`（转发侧车）。
+    #[test]
+    fn t05b_enrich_channels_forward_when_not_owned() {
+        let _guard = crate::models::test_env_lock();
+        let dir = temp_dir("t05b-none");
+        std::env::set_var("BM_USER_DATA", &dir);
+        let store = Arc::new(Store::new(DomainFlags::from_spec("none")).unwrap());
+        for channel in ["bm:add", "bm:update", "bm:updateBatch"] {
+            assert!(
+                dispatch_store(&store, channel, &[]).is_none(),
+                "{channel} 未接管时必须返回 None 转发侧车"
+            );
+        }
+        // 只接管 categories：3 个 bookmarks 通道仍然转发
+        let partial = Arc::new(Store::new(DomainFlags::from_spec("categories")).unwrap());
+        for channel in ["bm:add", "bm:update", "bm:updateBatch"] {
+            assert!(
+                dispatch_store(&partial, channel, &[]).is_none(),
+                "{channel} 在 categories-only 下必须转发"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 默认开关不得被本批次改动：未设 `BM_RUST_DOMAINS` 时必须是 `none`。
+    ///
+    /// 一旦默认翻转，14 个通道会立刻从 Node 切到 Rust 执行 —— 这是阶段二最危险的
+    /// 一把开关，任何批次都不许顺手改它。
+    #[test]
+    fn t05b_default_switch_is_still_none() {
+        let _guard = crate::models::test_env_lock();
+        let previous = std::env::var(crate::models::ENV_RUST_DOMAINS).ok();
+        std::env::remove_var(crate::models::ENV_RUST_DOMAINS);
+        let flags = DomainFlags::from_env();
+        std::env::remove_var(crate::models::ENV_RUST_DOMAINS);
+        assert!(
+            flags.is_none(),
+            "默认开关必须是 none（无人接管），实际 raw={:?} owned={:?}",
+            flags.raw(),
+            flags.list()
+        );
+        assert_eq!(flags.list(), Vec::<String>::new(), "默认不得接管任何域");
+        if let Some(value) = previous {
+            std::env::set_var(crate::models::ENV_RUST_DOMAINS, value);
+        }
     }
 
     /// 部分接管：只命中已接管的域，其余仍然转发。

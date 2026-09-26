@@ -131,6 +131,21 @@ src-tauri/target/release/bundle/nsis/bookmark-manager_<ver>_x64-setup.exe  # NSI
 | 凭证 / Cookie 加密 | Electron DPAPI 加密的旧数据无法用垫片密钥解密，首次会走 fallback |
 | 打包体积 | 需随包携带 Node 运行时（`tauri:prepare` 自动复制，约 100 MB），Rust 化后可移除 |
 | 原生另存对话框 | 走 Tauri dialog 插件（前端 JS API），已实现 |
+| **截图（screenshot）不可用** | Tauri 侧车里没有 Electron 的 `BrowserWindow` / CDP，`captureScreenshot` 无法工作。`screenshot.js` 已加止损：检测到宿主可用时立刻返回 `{ok:false, error:'截图功能在当前运行时（Tauri 侧车）不可用'}`，不再空等 2 秒再失败。**根因修复（用 Tauri WebviewWindow 或 CDP 替代）排在第 3 批**。 |
+| **`settings:save` 未迁到 Rust** | 设计文档列了 12 个写通道，实际迁 11 个。`settings:save` 额外要调 `clearProxyCache()`，迁它需要新造一个反向通道，收益不抵复杂度。该通道留在侧车，写仍然经双模 `store.js` 落到 Rust，单一写入者契约不受影响。 |
+| **默认开关仍为 `none`** | `BM_RUST_DOMAINS` 默认不接管任何域（与阶段一逐字一致）。11 个通道已就绪但未启用；翻转 `all` 是独立的发布动作，不在 T05 范围内。 |
+| **侧车复合通道的读-改-写与 Rust 的域事务锁不相交（已实测确认）** | Node 侧仍未迁移的复合通道（非本批 11 个，形如 `snap:restore` / `io:import*` / `classify:apply`）是「读全量 → 改 → 写全量」，走的是 Node 的 `withDomainTx`，与 Rust 的 `Store::lock_domain` **是两把不同的锁**，互不阻塞，并发时会互相覆盖。这不再是理论推演：QA 已用 `snap:restore` 做出确定性复现 —— 持 Rust 域锁期间 `snap:restore` 照常完成并落盘（改动真实生效，非仅返回成功），Rust 复合通道则被阻塞。**两把锁已实测确认不相交。** 驱动用例：`qa_e2e::t05b_host_path_fork_is_real`（由服务宿主 Fork、`snap:restore` 驱动）。**默认 `none` 下不可达；翻转 `all` 前必须先处理（要么把这些通道也迁到 Rust，要么让 Node 侧改用 `store.patch` 走同一把锁）。** 富化路径已经是字段级 `store.patch`（`Store::patch` 持 `lock_domain`），**不在**此列。 |
+
+## 6.1 开发链路的已知坑（不是代码 bug，是流程缺口）
+
+| 现象 | 说明 |
+|---|---|
+| **`tauri dev` 跑的是侧车副本，不是源码 —— 已加 `pretauri:dev` 缓解（当前状态）** | `bridge.rs::backend_dir()` 的候选顺序是 `resource_dir()/backend` → `.../resources/backend` → exe 同级 → **最后**才回退到仓库根的 `sidecar/`。而 `bundle.resources` 在 dev 下也会把 `src-tauri/resources` 拷进 `target/debug/`，所以 dev 启动的是**那份副本**。`beforeBuildCommand` 挂了 `prepare-tauri.mjs`，但 `beforeDevCommand` **没挂** —— 只改 JS 后端源码时，dev 里跑的仍是旧副本，表现为「改了不生效」。<br>**当前采用 ①**：`package.json` 已加 `"pretauri:dev": "node scripts/prepare-tauri.mjs"`。npm 的 pre 钩子保证 `npm run tauri:dev` 前必然同步三份副本。**注意覆盖面**：只对 `npm run tauri:dev` 生效，`npx tauri dev` / `cargo tauri dev` 仍会跑旧副本 —— 走这两条路要手动 `npm run tauri:prepare`。<br>已实测覆盖到：`prepare-tauri.mjs` 第 6 步会镜像 `target/<profile>/resources/backend/`（含 debug **与** release），所以 `tauri dev` 实际加载的那份也在射程内。
+| **修法候选与取舍（实际采用 ①）** | ① `package.json` 加 `pretauri:dev`：**只对 `npm run tauri:dev` 生效**，`npx tauri dev` / `cargo tauri dev` 照样跑副本，覆盖面窄 —— **但已足够覆盖团队当前工作流，故采用**。② 把 prepare 塞进 `beforeDevCommand`：Tauri CLI 必然执行，但本质仍是「靠记得同步」。③（**推荐**）改 `backend_dir()`：debug 构建下**优先**回仓库根 `sidecar/` —— dev 永远跑源码，「副本过期」这个状态根本不存在，也不再需要 dev 侧 prepare。已确认 `frontend_root()` 是编译期常量 `env!("CARGO_MANIFEST_DIR")/..`（不依赖 cwd）、`resolve_cwd()` 对仓库内脚本本来就返回 `frontend_root()`（`node_modules` 从仓库解析）。 |
+| **采用 ③ 后的残留盲区（必须知道）** | 本项目里 `cfg!(dev)` 与 `cfg!(debug_assertions)` **等价** —— `tauri_build::build()` 会输出 `cargo:rustc-cfg=dev`（tauri-build-2.6.3/src/lib.rs:206-212），而 `cargo test --lib` 也是 dev profile，所以两种写法都无法区分「`tauri dev`」与「`tauri build --debug`」。后果：**`tauri build --debug` 产出的包也会优先用仓库根 `sidecar/`**，等于打包态的后端副本在这一档下永远不被执行验证。<br>· 不是正确性问题：用户机器上没有仓库时 `locate_script()` 返回 `None`，会正确回落 `resources/backend`。<br>· **但是验证盲区**：本地 `tauri build --debug` 悄悄测的是源码树而不是打包产物。要验打包产物必须走 release 构建。 |
+| **③ 未被采用（`pretauri:dev` 已加）** | 结论变更：最终采用 ① 加 `pretauri:dev`，**没有**改 `backend_dir()`。因此下面几条关于 ③ 的连带影响均为**未落地的推演**，保留仅作后续若重启 ③ 时的参考，**不描述当前代码状态**： |
+| **改 `backend_dir()` 的连带影响** | `resolve_node()` 与 `resolve_cwd()` 都调 `backend_dir()`。③ 落地后 dev 下 `resolve_node()` 在仓库根找不到 `node.exe`，会落到**系统 `node`** —— 这是期望行为（dev 本来就该用系统 Node，不该用副本里的便携 Node）。改完必须确认这三处行为一致。 |
+| **③ 落地后 `resolve_script()` 的兜底分支在 debug 下不可达** | `resolve_script()` 末尾有一条兜底：直接用 `frontend_root()/sidecar/node-host.mjs`。③ 落地后 debug 下候选 1 就是 `frontend_root()/sidecar`，**它若落空，兜底查的是同一个文件、必然也落空** → 这条兜底在 debug 下是死代码（release 与「所有候选都不存在」的场景仍靠它兜）。**原因**：`backend_dir()` 用的是 `find(\|p\| locate_script(p).is_some())`，候选 1 落空会自动**滑到下一个候选**而不是返回 `None`，所以 `resolve_script()` 在第一个分支就 return 了，根本到不了兜底。<br>⚠️ 别对着这条兜底写断言/用例 —— 测的是死代码。落地时会在它上方加注释标明。 |
 
 ## 7. 阶段二建议顺序
 

@@ -17,6 +17,7 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "tauri:prepare": "node scripts/prepare-tauri.mjs",
+    "pretauri:dev": "node scripts/prepare-tauri.mjs",
     "pretauri:build": "node scripts/prepare-tauri.mjs",
     "test:sidecar": "node scripts/test-sidecar.mjs",
     "build": "vite build && node scripts/fix-preload.cjs && electron-builder --publish never",

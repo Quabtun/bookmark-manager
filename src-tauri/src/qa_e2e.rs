@@ -40,6 +40,9 @@ pub(crate) struct Host {
     /// 两条路径共用这一个对象，才能真实复现生产形态（只有一把域事务锁）。
     /// 若各自 new 一个 Store，锁就是两把，测出来的分叉是假的。
     store: Arc<Store>,
+    /// 侧车 ready 帧上报的通道清单 —— 与 `bm_status.channels` 同源
+    /// （T05-b 用它断言新通道 `bm:enrich` 确实注册进了侧车）。
+    channels: Vec<String>,
     /// 串行化本模块的用例：`Store::new()` 读进程级环境变量 `BM_USER_DATA`，
     /// 并行执行会互相踩目录。持锁到 Host 析构为止。
     _guard: QaGuard,
@@ -89,6 +92,14 @@ impl Host {
     /// 宿主这一侧真实的 `Store`（与 `handle_host` 共用同一实例）。
     pub(crate) fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// 侧车 ready 帧上报的通道清单（`bm_status.channels` 同源）。
+    ///
+    /// 用来断言「新增的侧车通道已注册」：未注册的通道被请求时侧车会直接回
+    /// `未注册的 IPC 通道: xxx`，这条断言能在通道名拼错时立刻失败。
+    pub(crate) fn channels(&self) -> &[String] {
+        &self.channels
     }
 
     pub(crate) fn ask(&self, channel: &str, args: Vec<Value>) -> Value {
@@ -321,15 +332,25 @@ fn start_with(domains: &str, user_data: &Path, mode: WriteMode) -> Host {
         }
     });
 
-    ready_rx
+    let ready: Value = ready_rx
         .recv_timeout(Duration::from_secs(60))
         .expect("侧车未上报 ready");
+    let channels = ready
+        .get("channels")
+        .and_then(|list| list.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     Host {
         conn,
         req,
         seq: AtomicU64::new(0),
         frames,
+        channels,
         store: host_store,
         _guard: guard,
         _child: child,
@@ -1595,28 +1616,38 @@ fn t05a_concurrent_writes_are_atomic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 证明「宿主路径」与「前端复合操作路径」的分叉**确实存在**（工程师请求留证，给 T05-b 方案讨论用）。
+/// 证明「Node 未迁移复合通道」与「Rust 原生复合通道」的**锁不相交**（T05-b 后仍存活的分叉）。
 ///
-/// ## 分叉的形状
-/// - **前端复合操作**（T05-a 起）:`owned_write` 持 `store.lock_domain(kind)` 跨越「读 → 改 → 写」。
-/// - **宿主路径**（Node 侧）:`loadXxx()` **fs 读** → 本地计算 → `store.write` 一次 host 调用。
-///   `store.read` / `store.write` **都不拿域事务锁**（store.rs 顶部文档明确禁止 ——
-///   否则复合操作持锁期间再调它们会自锁，`std::sync::Mutex` 不可重入）。
-///   所以这条路径的「读」和「写」之间**裸着**，且读的是 fs 而 Rust 读的是缓存。
+/// ## 为什么必须换掉原来驱动 `bm:update` 的写法
+/// T05-a 时本用例用 `bm:update` 代表「Node 侧路径」，因为当时它确实还由 Node 处理。
+/// **T05-b 把 `bm:add` / `bm:update` / `bm:updateBatch` 迁到了 Rust**，生产形态下
+/// `bm_call('bm:update')` 直接命中 `cmds::dispatch_store`，Node 同名 handler **不再执行**。
+/// 继续用 `bm:update` 驱动，测的就是一条生产上已经死的路径 —— 结论会失真。
 ///
-/// 两条路径共用**同一个** `Store`（生产形态也是只有一个、只有一把域锁），
-/// 因此不需要靠碰运气去撞竞态窗口 —— 只要证明「宿主路径不需要那把锁，而复合操作需要」，
-/// 二者可互相覆盖就成立。这是**确定性判据**，不依赖时序。
+/// 本轮改用 **`snap:restore`**：它是 T05-b 之后**仍未迁移**、生产上**仍然活跃**的
+/// Node 复合通道（读全量 → 改 → 写全量），形态与 `io:import*` / `classify:apply` 同类。
 ///
-/// ## 判据
-/// 测试线程持有域事务锁期间：宿主 `store.write` **仍能完成**，而 `bm:delete` **被阻塞**。
+/// ## 分叉的形状（两把锁在两个进程里，互不知情）
+/// - **Rust 原生复合通道**：`owned_write` 持 `store.lock_domain(kind)` 跨越「读 → 改 → 写」。
+/// - **Node 未迁移复合通道**：`safeHandleTx` 持 **Node 进程内** 的 `AsyncMutex`，
+///   末端 `saveBookmarks()` → `store.write` 一次宿主 RPC。`store.write` **不拿 Rust 的域事务锁**
+///   （store.rs 顶部文档明确禁止 —— `std::sync::Mutex` 不可重入，复合操作持锁期间再调会自锁）。
+///
+/// 于是：**Rust↔Rust 串行、Node↔Node 串行，但 Rust↔Node 完全不串行**。
+/// 又因为 Node 侧读的是 fs、Rust 侧读的是缓存，同一域存在两个互相看不见的临界区。
+///
+/// ## 判据（确定性，不依赖时序）
+/// 测试线程持有 Rust 域事务锁期间：
+/// - `snap:restore`（Node 复合）**仍能完成，且改动真的落盘** ⇒ 它绕过了 Rust 那把锁；
+/// - `bm:delete`（Rust 复合）**被阻塞** ⇒ 它确实需要那把锁。
+///
+/// 两者同时成立 ⇒ 两类临界区可互相覆盖，是**实测确认**而非「理论上」。
 ///
 /// ## 可达性
-/// 默认 `none` 下不可达；T05-a 的 8 个通道被接管后 Node 同名 handler 不执行，也不可达。
-/// **T05-b 迁 `bm:add` / `bm:update` 时会真暴露** —— 这两个通道仍是 Node 侧处理，
-/// 而它们正是 `useMaintenance.js`（并发 6）与 `useImport.js`（并发 4）在打的那两个。
+/// 默认 `BM_RUST_DOMAINS=none` 下不可达（Rust 不接管，所有写都走 Node 那把锁，自洽）。
+/// 文档 `docs/TAURI_MIGRATION.md:137` 已记为「翻转开关前需处理」，本用例为该结论留证。
 #[test]
-#[ignore] // 记录已知分叉，不是回归失败；T05-b 根治后应能转绿并去掉本标注
+#[ignore] // 记录已知分叉，不是回归失败；翻转域开关前根治后才应转绿
 fn t05b_host_path_fork_is_real() {
     let dir = temp_dir("t05b-fork");
     let host = start("bookmarks", &dir);
@@ -1627,34 +1658,74 @@ fn t05b_host_path_fork_is_real() {
             json!({
                 "id": format!("bm-{i}"),
                 "url": format!("https://example.com/{i}"),
-                "title": format!("t{i}")
+                "title": format!("t{i}"),
+                "categoryId": "cat-0"
             })
         })
         .collect();
-    let saved = host.ask("bm:save", vec![Value::Array(seed)]);
-    assert!(saved["error"].is_null(), "播种失败：{saved}");
+    let saved = host.ask("bm:save", vec![Value::Array(seed.clone())]);
+    assert_eq!(saved["result"], json!(true), "播种失败：{saved}");
 
-    // ---- 测试线程持有域事务锁 ----
+    // 造一个可观察的改动目标：把 bm-0 的分类改成 cat-9，稍后由 snap:restore 还原回 cat-0
+    let snap = host.ask("snap:create", vec![Value::Array(seed), json!({ "name": "qa", "kind": "manual" })]);
+    // 注意：ask 返回的是整帧 `{"id":..,"ok":..,"result":..}`，业务值在 `result` 里
+    let snap_id = snap
+        .get("result")
+        .and_then(|v| v.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("snap:create 未返回 id：{snap}"))
+        .to_string();
+    println!("[QA T05-b 分叉] 快照 {snap_id} 已建");
+
+    let moved = crate::cmds::dispatch_store(
+        &store,
+        "bm:update",
+        &[json!("bm-0"), json!({ "categoryId": "cat-9" })],
+    );
+    let moved = moved.expect("owned=bookmarks 时 bm:update 必须由 Rust 处理");
+    assert!(
+        moved.as_ref().map(|v| v["error"].is_null()).unwrap_or(false),
+        "Rust 侧 bm:update 失败：{moved:?}"
+    );
+    let cat_now = |s: &Arc<crate::store::Store>| -> String {
+        s.get(crate::models::Kind::Bookmarks)
+            .unwrap()
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|b| b.get("categoryId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string()
+    };
+    assert_eq!(cat_now(&store), "cat-9", "前置改动未生效，后续判据无意义");
+
+    // ---- 测试线程持有 Rust 域事务锁 ----
     let guard = store
         .lock_domain(crate::models::Kind::Bookmarks)
         .expect("取域事务锁失败");
 
-    // A. 宿主路径：主线程直接问即可（不需要并发，判据是「能不能过锁」而非时序）。
-    //    持锁期间它能完成 ⇒ 它不拿域事务锁。
-    let updated = host.ask("bm:update", vec![json!("bm-0"), json!({ "title": "宿主改过" })]);
-    let host_label = if updated["error"].is_null() {
-        "完成".to_string()
+    // A. Node 未迁移复合通道：主线程直接问即可（判据是「能不能过锁」而非时序）。
+    let restored = host.ask("snap:restore", vec![json!(snap_id)]);
+    let restored_value = restored["result"].clone();
+    let node_label = if restored_value["error"].is_null() {
+        format!("完成 {restored_value}")
     } else {
-        format!("异常 {updated}")
+        format!("异常 {restored_value}")
     };
-    println!("[QA T05-b 分叉] 持锁期间 → 宿主路径(store.write): {host_label}");
+    println!("[QA T05-b 分叉] 持锁期间 → Node 复合通道(snap:restore): {node_label}");
     assert!(
-        updated["error"].is_null(),
-        "宿主 store.write 不拿域事务锁，持锁期间应仍能完成。\
-         若它也被阻塞，说明宿主路径已被保护、分叉不存在 —— 应更新本用例与结论"
+        restored_value["error"].is_null(),
+        "Node 复合通道只拿 Node 进程内的 AsyncMutex，拿不到 Rust 的域事务锁，\
+         持锁期间应仍能完成。若它也被阻塞，说明两侧锁已打通、分叉已根治 —— 应更新本用例与结论"
+    );
+    // 关键：不只是「调用返回了」，而是**改动真的落盘了** —— 证明写确实绕过了 Rust 那把锁
+    assert_eq!(
+        cat_now(&store),
+        "cat-0",
+        "持锁期间 Node 复合通道的写必须真的落盘；若没落盘，本用例证明不了分叉"
     );
 
-    // B. 前端复合操作：另一线程发起，持锁期间应被阻塞。
+    // B. Rust 原生复合通道：另一线程发起，持锁期间应被阻塞。
     //    注意不能把 `host` 传进线程 —— Host 持有 `MutexGuard`，不是 Send。
     let (tx_rust, rx_rust) = std::sync::mpsc::channel();
     let st = Arc::clone(&store);
@@ -1665,12 +1736,12 @@ fn t05b_host_path_fork_is_real() {
 
     let rust_done = rx_rust.recv_timeout(Duration::from_secs(2));
     println!(
-        "[QA T05-b 分叉] 持锁期间 → 前端复合操作(bm:delete): {}",
+        "[QA T05-b 分叉] 持锁期间 → Rust 复合通道(bm:delete): {}",
         if rust_done.is_ok() { "完成" } else { "阻塞" }
     );
     assert!(
         rust_done.is_err(),
-        "前端复合操作必须持域事务锁，持锁期间应被阻塞。\
+        "Rust 复合通道必须持域事务锁，持锁期间应被阻塞。\
          若它完成了，说明锁没有跨越整个复合操作 —— T05-a 的并发 bug 又回来了"
     );
 
@@ -1681,15 +1752,212 @@ fn t05b_host_path_fork_is_real() {
     );
     let _ = handle.join();
 
-    // 放锁后 B 必须能跑完，且分叉的最终后果可观察：两条改动都应生效
-    let left = store
-        .get(crate::models::Kind::Bookmarks)
-        .unwrap()
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
-    println!("[QA T05-b 分叉] 放锁后：剩 {left} 条（宿主改 1 条 + 原生删 1 条，均无损时 99）");
-    assert_eq!(left, 99, "放锁后两条路径的改动都应生效");
+    // 放锁后 B 必须能跑完，且两条路径的改动都应生效：还原回 cat-0 + 删掉 bm-1
+    let final_list = store.get(crate::models::Kind::Bookmarks).unwrap();
+    let arr = final_list.as_array().unwrap();
+    println!(
+        "[QA T05-b 分叉] 放锁后：剩 {} 条（还原 1 条 + 原生删 1 条，均无损时 99）",
+        arr.len()
+    );
+    assert_eq!(arr.len(), 99, "放锁后两条路径的改动都应生效");
+    assert_eq!(
+        arr.first().and_then(|b| b.get("categoryId")).and_then(|v| v.as_str()),
+        Some("cat-0"),
+        "Node 侧的还原不能被 Rust 侧的删除覆盖"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `bm:updateBatch` 的**语义**在 Rust 原生路径与 Node 路径下必须逐字段一致（T05-b 差分）。
+///
+/// 工程师在 T05-b 里改了 Node 侧 `bm:updateBatch` 的富化分组：
+/// 旧实现「按 url 反查第一条」，同一 url 命中多条时只有一条拿到 favicon；
+/// 新实现改成 `idsByUrl: Map<url, ids[]>`，与 Rust 侧 `bm_update_batch` 的分组方式对齐。
+/// 他明确要求确认**这不是回归**，且 Electron 路径（`BM_RUST_DOMAINS=none`）也会受影响。
+///
+/// 本用例的做法：同一份种子 + 同一组输入，分别在
+/// - `owned=none`      → `Host::ask` 打到 Node handler（生产未接管时的真实路径，也是 Electron 路径）
+/// - `owned=bookmarks` → `cmds::dispatch_store` 打到 Rust（生产接管后的真实路径）
+/// 下各跑一次，读回磁盘 JSON 逐字段比对。
+///
+/// 覆盖两组被点名的语义：
+/// 1. `categoryId: null` + `_isManual: true` → JS 里 `null !== undefined` 为真，
+///    因此**必须**写出 `manualCategoryId: null, manualSet: true`（而不是跳过）；
+/// 2. 多条同 url → 富化分组必须覆盖每一条（`idsByUrl` 语义，而不是「反查第一条」）。
+///
+/// 归一化说明：两次运行的 `updatedAt` 是各自 `Date.now()` / `now_millis()`，必然不同，
+/// 比对前剔除该字段；其余字段（含键的存在性、null 与缺失的区别）一律严格比对。
+#[test]
+fn t05b_update_batch_semantics_match_node_owned_vs_none() {
+    // 同一份种子：两条路径都用 host.ask("bm:save") 播种，保证唯一变量是 updateBatch 的处理器
+    let seed: Vec<Value> = (0..6)
+        .map(|i| {
+            json!({
+                "id": format!("bm-{i}"),
+                "url": format!("https://example.com/{i}"),
+                "title": format!("t{i}"),
+                "categoryId": "cat-0",
+                "createdAt": 13216312592000000u64
+            })
+        })
+        .collect();
+
+    // items 覆盖：① 两条改成同一个新 url（idsByUrl 分组）
+    //            ② categoryId: null + _isManual（JS null !== undefined）
+    //            ③ categoryId 有值但**不带** _isManual（不应写 manual*）
+    //            ④ 非法 url（应整项跳过，且不计入 count）
+    //            ⑤ 白名单外字段 id / createdAt（必须被过滤）
+    //            ⑥ _isManual 自身不得落盘
+    let items = json!([
+        { "id": "bm-0", "data": { "url": "https://shared.example/x", "_isManual": true } },
+        { "id": "bm-1", "data": { "url": "https://shared.example/x", "_isManual": true } },
+        { "id": "bm-2", "data": { "categoryId": null, "_isManual": true } },
+        { "id": "bm-3", "data": { "categoryId": "cat-7" } },
+        { "id": "bm-4", "data": { "url": "javascript:alert(1)" } },
+        { "id": "bm-5", "data": { "id": "hack", "createdAt": 1, "title": "改过了" } },
+        { "id": "not-exist", "data": { "title": "不存在" } }
+    ]);
+
+    // ---- 路径 A：owned=none → Node handler（Electron 路径同理） ----
+    let dir_a = temp_dir("t05b-ub-node");
+    let (a_count, a_disk) = {
+        let host = start("none", &dir_a);
+        let s = host.ask("bm:save", vec![Value::Array(seed.clone())]);
+        assert_eq!(s["result"], json!(true), "A 播种失败：{s}");
+        let r = host.ask("bm:updateBatch", vec![items.clone()]);
+        // ask 返回整帧，业务值在 `result` 里（Rust 侧 dispatch_store 直接返回业务值）
+        let r_value = r["result"].clone();
+        println!("[QA T05-b updateBatch] Node 路径返回 {r_value}");
+        let count = r_value.get("count").and_then(|v| v.as_u64());
+        let raw = std::fs::read_to_string(dir_a.join("bookmarks.json"))
+            .expect("A 侧 bookmarks.json 应存在");
+        let disk: Value = serde_json::from_str(&raw).expect("A 侧 JSON 解析失败");
+        (count, disk)
+    }; // host 在此 drop，释放 crate 级环境锁，才能起第二个 Host
+
+    // ---- 路径 B：owned=bookmarks → Rust 原生 ----
+    let dir_b = temp_dir("t05b-ub-rust");
+    let (b_count, b_disk) = {
+        let host = start("bookmarks", &dir_b);
+        let store = Arc::clone(host.store());
+        let s = host.ask("bm:save", vec![Value::Array(seed.clone())]);
+        assert_eq!(s["result"], json!(true), "B 播种失败：{s}");
+        let dispatched = crate::cmds::dispatch_store(&store, "bm:updateBatch", &[items.clone()]);
+        assert!(
+            dispatched.is_some(),
+            "owned=bookmarks 时 bm:updateBatch 必须由 Rust 处理"
+        );
+        let r = dispatched.unwrap().expect("Rust 侧 dispatch 出错");
+        println!("[QA T05-b updateBatch] Rust 路径返回 {r}");
+        let count = r.get("count").and_then(|v| v.as_u64());
+        let raw = std::fs::read_to_string(dir_b.join("bookmarks.json"))
+            .expect("B 侧 bookmarks.json 应存在");
+        let disk: Value = serde_json::from_str(&raw).expect("B 侧 JSON 解析失败");
+        (count, disk)
+    };
+
+    // ---- 1) count 必须一致，且等于「合法且命中的条目数」= 5 ----
+    //   bm-0 / bm-1 / bm-2 / bm-3 / bm-5 命中且合法；bm-4 非法 url 跳过；
+    //   not-exist 找不到跳过。bm-5 虽然带了白名单外的 id/createdAt，但 title 合法 → 仍计数。
+    assert_eq!(a_count, Some(5), "Node 路径 count 不符：{a_count:?}");
+    assert_eq!(b_count, Some(5), "Rust 路径 count 不符：{b_count:?}");
+
+    // ---- 2) 逐字段比对落盘结果（剔除 updatedAt） ----
+    let strip = |v: &Value| -> Value {
+        match v {
+            Value::Array(a) => Value::Array(
+                a.iter()
+                    .map(|item| match item {
+                        Value::Object(m) => Value::Object(
+                            m.iter()
+                                .filter(|(k, _)| k.as_str() != "updatedAt")
+                                .map(|(k, w)| (k.clone(), w.clone()))
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    };
+    let a_norm = strip(&a_disk);
+    let b_norm = strip(&b_disk);
+    if a_norm != b_norm {
+        panic!(
+            "bm:updateBatch 的 Rust 路径与 Node 路径落盘结果不一致：{}",
+            first_diff(&a_norm, &b_norm)
+        );
+    }
+    println!("[QA T05-b updateBatch] Rust 与 Node 落盘结果逐字段一致");
+
+    // ---- 3) 两组被点名的语义，各自钉住绝对值（不依赖两条路径互比） ----
+    let list = b_norm.as_array().unwrap();
+    let by_id = |id: &str| -> Value {
+        list.iter()
+            .find(|b| b.get("id").and_then(|v| v.as_str()) == Some(id))
+            .unwrap_or_else(|| panic!("找不到 {id}"))
+            .clone()
+    };
+
+    // (a) categoryId: null + _isManual → 必须写出 manualCategoryId: null + manualSet: true
+    let bm2 = by_id("bm-2");
+    assert_eq!(
+        bm2.get("manualCategoryId"),
+        Some(&Value::Null),
+        "categoryId:null + _isManual 时，JS 的 `null !== undefined` 为真，\
+         必须写出 manualCategoryId:null（写漏了就是与 Node 语义不一致）：{bm2}"
+    );
+    assert_eq!(bm2.get("manualSet"), Some(&json!(true)), "manualSet 必须为 true：{bm2}");
+
+    // (b) categoryId 有值但不带 _isManual → 不得写 manual*
+    let bm3 = by_id("bm-3");
+    assert_eq!(bm3.get("categoryId"), Some(&json!("cat-7")), "categoryId 应更新：{bm3}");
+    assert!(
+        bm3.get("manualCategoryId").is_none() && bm3.get("manualSet").is_none(),
+        "不带 _isManual 时不得写 manual* 字段：{bm3}"
+    );
+
+    // (c) idsByUrl 语义：bm-0 与 bm-1 都改成了同一个新 url，两条都必须生效
+    assert_eq!(
+        by_id("bm-0").get("url"),
+        Some(&json!("https://shared.example/x")),
+        "bm-0 的 url 应已更新"
+    );
+    assert_eq!(
+        by_id("bm-1").get("url"),
+        Some(&json!("https://shared.example/x")),
+        "bm-1 的 url 应已更新 —— 同 url 多条必须**都**命中，\
+         这是 `idsByUrl` 相对旧「反查第一条」的差别所在"
+    );
+
+    // (d) 非法 url 整项跳过：bm-4 原样不动
+    assert_eq!(
+        by_id("bm-4").get("url"),
+        Some(&json!("https://example.com/4")),
+        "非法 url 的条目必须整项跳过（url 与 title 都不变）：{}",
+        by_id("bm-4")
+    );
+
+    // (e) 白名单外字段被过滤：id / createdAt 不得被覆盖
+    assert_eq!(by_id("bm-5").get("id"), Some(&json!("bm-5")), "id 不可被覆盖");
+    assert_eq!(
+        by_id("bm-5").get("createdAt"),
+        Some(&json!(13216312592000000u64)),
+        "createdAt 不可被覆盖"
+    );
+    assert_eq!(by_id("bm-5").get("title"), Some(&json!("改过了")), "title 应更新");
+
+    // (f) _isManual 自身不得落盘
+    for id in ["bm-0", "bm-1", "bm-2", "bm-3"] {
+        assert!(
+            by_id(id).get("_isManual").is_none(),
+            "{id} 不应带 _isManual 字段：{}",
+            by_id(id)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }

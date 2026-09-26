@@ -152,10 +152,11 @@ describe('performInstallInProcess', () => {
 })
 
 describe('launchNewVersion', () => {
-  test('返回 ok 结构', () => {
-    // launchNewVersion 不同步抛出错误（spawn 是异步的）
-    // 只验证返回结构
-    const result = launchNewVersion('notepad.exe')
+  test('返回 ok 结构', async () => {
+    // launchNewVersion 返回的是 Promise，必须 await 才能拿到 {ok, pid}；
+    // 不 await 时 `result` 是 Promise 对象，`result.ok` 恒为 undefined → 用例必然红。
+    const result = await launchNewVersion('notepad.exe')
     assert.ok(result.ok, '应返回 ok: true')
+    assert.ok(typeof result.pid === 'number', '应返回 pid')
   })
 })

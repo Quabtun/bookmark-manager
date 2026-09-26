@@ -6,7 +6,8 @@ import {
   loadCategories, saveCategories,
   loadSettings, saveSettings,
   FILES, FAVICONS_DIR, IMAGES_DIR, DATA_DIR, DEFAULT_DATA_DIR,
-  getDataDir, setDataDir, saveDataDirPreference, withDomainTx
+  getDataDir, setDataDir, saveDataDirPreference, withDomainTx,
+  isDomainOwnedByRust, hostAvailable
 } from './store.js'
 import { startAutoBackup, stopAutoBackup, createBackupNow, listBackups } from './backup.js'
 import { createPreviewWindow, closePreviewWindow, listPreviewWindows, closeAllPreviewWindows, focusPreviewWindow } from './preview-windows.js'
@@ -143,6 +144,77 @@ export function registerIpc() {
     return true
   })
 
+  /**
+   * 富化（favicon / 截图）的统一落盘点。
+   *
+   * 关键设计：**接管态下用字段级 `store.patch` 写回，而不是「load 全量 → 改 → save 全量」**。
+   * 后者与 Rust 原生通道的整域回写会互相覆盖（QA Minor 2 那条分叉）：
+   * Rust 侧刚写完，Node 侧基于旧快照又整域回写一次，Rust 的写入就丢了。
+   * `store.patch` 由 Rust 就地执行（cmds.rs::store_patch，已带域事务锁），只改一个条目。
+   *
+   * @param {string|string[]} idOrIds 单条 id 或共享同一 url 的多条 id
+   * @param {string} url 要抓取的 URL
+   * @returns {Promise<{ok: true}>} 永不抛（富化失败不影响主流程）
+   */
+  async function runEnrich(idOrIds, url) {
+    try {
+      const ids = Array.isArray(idOrIds)
+        ? idOrIds.filter((x) => typeof x === 'string' && x)
+        : typeof idOrIds === 'string' && idOrIds
+          ? [idOrIds]
+          : []
+      if (!ids.length || !url) return { ok: true }
+
+      const owned = isDomainOwnedByRust('bookmarks')
+      /** 字段级写回；返回是否命中该 id */
+      const patchOne = async (id, patch) => {
+        if (owned) {
+          const r = await globalThis.__BM_HOST__('store.patch', { kind: 'bookmarks', id, patch })
+          return !!(r && r.ok)
+        }
+        let hit = false
+        await withDomainTx('bookmarks', async () => {
+          const arr = loadBookmarks()
+          const i = arr.findIndex((x) => x.id === id)
+          if (i === -1) return
+          arr[i] = { ...arr[i], ...patch }
+          hit = true
+          await saveBookmarks(arr)
+        })
+        return hit
+      }
+
+      const fname = await fetchFavicon(url).catch(() => null)
+      if (fname) {
+        for (const id of ids) {
+          if (await patchOne(id, { favicon: fname })) {
+            send('bm:favicon-updated', { id, favicon: fname })
+          }
+        }
+      }
+
+      // Electron 路径保留原「延迟 2 秒」以避免与 favicon 抢占资源；
+      // Tauri 路径下截图本就不可用（screenshot.js 已止损），不必白等。
+      if (!hostAvailable()) await new Promise((r) => setTimeout(r, 2000))
+      const shot = await captureScreenshot(url).catch(() => ({ ok: false }))
+      if (shot && shot.ok) {
+        for (const id of ids) {
+          if (await patchOne(id, { screenshot: shot.file })) {
+            send('bm:screenshot-updated', { id, screenshot: shot.file })
+          }
+        }
+      }
+      return { ok: true }
+    } catch {
+      // 富化是旁路增强：任何异常都不得影响主流程
+      return { ok: true }
+    }
+  }
+
+  // Rust 接管 bm:add / bm:update / bm:updateBatch 后，由 Rust 侧 spawn 调用本通道做富化；
+  // 未接管时由下面的 bm:add / bm:update 自行 fire-and-forget 调用。
+  safeHandle('bm:enrich', async (_e, idOrIds, url) => await runEnrich(idOrIds, url))
+
   safeHandleTx('bm:add', 'bookmarks', async (_e, bookmark) => {
     // URL 验证：拒绝 javascript:、file: 等非 http/https 协议
     if (!bookmark || !bookmark.url || !isValidHttpUrl(bookmark.url)) {
@@ -178,31 +250,11 @@ export function registerIpc() {
     }
     list.push(bm)
     await saveBookmarks(list)
-    // 后台抓图标（原子更新，不重新加载整个列表）
+    // 后台富化（favicon / 截图）：统一走 runEnrich —— 接管态用字段级 store.patch 落盘，
+    // 避免「整域读-改-写」与 Rust 原生通道的写入互相覆盖。
     const addedId = bm.id
     const addedUrl = bm.url
-    fetchFavicon(addedUrl).then(async (fname) => {
-      if (!fname) return
-      // 读-改-写必须在域事务锁内：这里是 fire-and-forget，多个富化回调会并发跑
-      await withDomainTx('bookmarks', async () => {
-        const arr = loadBookmarks()
-        const idx = arr.findIndex((x) => x.id === addedId)
-        if (idx !== -1) { arr[idx].favicon = fname; await saveBookmarks(arr) }
-      })
-      send('bm:favicon-updated', { id: addedId, favicon: fname })
-    }).catch(() => {})
-    // 后台抓网页截图（延迟 2 秒，避免与 favicon 抢占资源）
-    setTimeout(() => {
-      captureScreenshot(addedUrl).then(async (result) => {
-        if (!result.ok) return
-        await withDomainTx('bookmarks', async () => {
-          const arr = loadBookmarks()
-          const idx = arr.findIndex((x) => x.id === addedId)
-          if (idx !== -1) { arr[idx].screenshot = result.file; await saveBookmarks(arr) }
-        })
-        send('bm:screenshot-updated', { id: addedId, screenshot: result.file })
-      }).catch(() => {})
-    }, 2000)
+    setImmediate(() => { runEnrich([addedId], addedUrl).catch(() => {}) })
     return bm
   })
 
@@ -229,28 +281,9 @@ export function registerIpc() {
     }
     await saveBookmarks(list)
     if (urlChanged) {
-      // 重新抓图标
-      fetchFavicon(patch.url).then(async (fname) => {
-        if (!fname) return
-        let updated = false
-        await withDomainTx('bookmarks', async () => {
-          const arr = loadBookmarks()
-          const i = arr.findIndex((x) => x.id === id)
-          if (i !== -1) { arr[i].favicon = fname; updated = true; await saveBookmarks(arr) }
-        })
-        if (updated) send('bm:favicon-updated', { id, favicon: fname })
-      }).catch(() => {})
-      // 重新抓截图
-      captureScreenshot(patch.url).then(async (result) => {
-        if (!result.ok) return
-        let updated = false
-        await withDomainTx('bookmarks', async () => {
-          const arr = loadBookmarks()
-          const i = arr.findIndex((x) => x.id === id)
-          if (i !== -1) { arr[i].screenshot = result.file; updated = true; await saveBookmarks(arr) }
-        })
-        if (updated) send('bm:screenshot-updated', { id, screenshot: result.file })
-      }).catch(() => {})
+      // URL 变了 → 重新富化（与 bm:add 共用 runEnrich，落盘走字段级 patch）
+      const changedUrl = patch.url
+      setImmediate(() => { runEnrich([id], changedUrl).catch(() => {}) })
     }
     return list[idx]
   })
@@ -267,7 +300,13 @@ export function registerIpc() {
     if (items.length > 5000) return { error: '单次批量更新不能超过 5000 条', count: 0 }
     const list = loadBookmarks()
     let count = 0
-    const changedUrls = []
+    // url → 命中该 url 的条目 id。
+    //
+    // 与旧实现的差别：旧实现把 url 逐个 push 成数组，富化时再「按 url 反查第一条」，
+    // 于是同一 url 命中多条时只有一条拿到 favicon。这里改成记录**每条**命中的 id，
+    // 与 Rust 侧 `bm_update_batch` 的分组方式一致（Rust 写盘时就已知 id，无需反查）。
+    // 富化是旁路增强，这个差别只会让「多条同 url」的场景多拿到几个图标，不是回归。
+    const idsByUrl = new Map()
     for (const it of items) {
       if (!it || typeof it !== 'object') continue
       const { id, data } = it
@@ -286,44 +325,18 @@ export function registerIpc() {
         list[idx].manualCategoryId = data.categoryId
         list[idx].manualSet = true
       }
-      if (urlChanged) changedUrls.push(safePatch.url)
+      if (urlChanged) {
+        const bucket = idsByUrl.get(safePatch.url) || []
+        bucket.push(id)
+        idsByUrl.set(safePatch.url, bucket)
+      }
       count++
     }
     if (count > 0) await saveBookmarks(list)
-    // URL 变化的批量重新抓图标/截图（每条独立异步）
-    for (const url of changedUrls) {
-      fetchFavicon(url).then(async (fname) => {
-        if (!fname) return
-        let hitId = null
-        await withDomainTx('bookmarks', async () => {
-          const arr = loadBookmarks()
-          for (let i = 0; i < arr.length; i++) {
-            if (arr[i].url === url) {
-              arr[i].favicon = fname
-              hitId = arr[i].id
-              break
-            }
-          }
-          await saveBookmarks(arr)
-        })
-        if (hitId) send('bm:favicon-updated', { id: hitId, favicon: fname })
-      }).catch(() => {})
-      captureScreenshot(url).then(async (result) => {
-        if (!result.ok) return
-        let hitId = null
-        await withDomainTx('bookmarks', async () => {
-          const arr = loadBookmarks()
-          for (let i = 0; i < arr.length; i++) {
-            if (arr[i].url === url) {
-              arr[i].screenshot = result.file
-              hitId = arr[i].id
-              break
-            }
-          }
-          await saveBookmarks(arr)
-        })
-        if (hitId) send('bm:screenshot-updated', { id: hitId, screenshot: result.file })
-      }).catch(() => {})
+    // URL 变化的批量重新富化：与 bm:add / bm:update 共用 runEnrich
+    // （接管态走字段级 store.patch，不整域回写）
+    for (const [url, ids] of idsByUrl) {
+      setImmediate(() => { runEnrich(ids, url).catch(() => {}) })
     }
     return { count }
   })

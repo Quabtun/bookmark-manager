@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { BrowserWindow } from 'electron'
-import { IMAGES_DIR, PREVIEWS_DIR } from './store.js'
+import { IMAGES_DIR, PREVIEWS_DIR, hostAvailable } from './store.js'
 
 function hashOf(s) {
   return crypto.createHash('sha1').update(s).digest('hex').slice(0, 16)
@@ -34,9 +34,18 @@ export async function captureScreenshot(url, options = {}) {
   const fileName = screenshotFileName(url)
   const fullPath = path.join(IMAGES_DIR, fileName)
 
-  // 已存在则直接返回缓存
+  // 已存在则直接返回缓存（缓存命中在任何运行时都可用，故放在止损判定之前）
   if (fs.existsSync(fullPath)) {
     return { ok: true, file: fileName, cached: true }
+  }
+
+  // 止损：Tauri 侧车下截图必然失败且白等 3 秒 ——
+  // sidecar/electron-shim.mjs 的 capturePage() 返回 Buffer.alloc(0)，
+  // 下面的 image.toPNG() 会抛 "img.toPNG is not a function"，而 waitMs=3000 先睡满才走到失败。
+  // 与其每次白等 3 秒，不如在入口直接返回不可用。
+  // 根治方案：WebView2 --remote-debugging-port + CDP Page.captureScreenshot（排在批 3）。
+  if (hostAvailable()) {
+    return { ok: false, error: '截图功能在当前运行时（Tauri 侧车）不可用' }
   }
 
   let win = null
