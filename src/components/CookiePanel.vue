@@ -2,7 +2,7 @@
   <teleport to="body">
     <transition name="fade">
       <div v-if="modelValue" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="close">
-        <div class="w-full max-w-3xl glass rounded-2xl shadow-glass p-5 animate-slide-up max-h-[85vh] flex flex-col">
+        <div class="w-full max-w-3xl glass rounded-lg shadow-glass p-5 animate-slide-up max-h-[85vh] flex flex-col">
           <div class="flex items-center justify-between mb-4">
             <div>
               <h3 class="text-lg font-semibold">🍪 Cookie 管理</h3>

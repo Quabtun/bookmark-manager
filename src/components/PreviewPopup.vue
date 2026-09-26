@@ -4,7 +4,7 @@
       <div v-if="visible && bookmark"
            class="fixed z-[90] w-80 pointer-events-none"
            :style="{ left: pos.x + 'px', top: pos.y + 'px' }">
-        <div class="glass rounded-2xl shadow-glass overflow-hidden border border-white/40 dark:border-slate-700/50">
+        <div class="glass rounded-lg shadow-glass overflow-hidden border border-white/40 dark:border-slate-700/50">
           <!-- 预览大图 -->
           <div class="h-36 bg-slate-100 dark:bg-slate-700 relative overflow-hidden">
             <img v-if="imageDataUrl" :src="imageDataUrl" class="w-full h-full object-cover" @error="imageDataUrl = null" />

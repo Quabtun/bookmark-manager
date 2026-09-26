@@ -2,7 +2,7 @@
   <teleport to="body">
     <transition name="fade">
       <div v-if="modelValue" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="close">
-        <div class="w-full max-w-2xl glass rounded-2xl shadow-glass p-5 animate-slide-up max-h-[85vh] flex flex-col">
+        <div class="w-full max-w-2xl glass rounded-lg shadow-glass p-5 animate-slide-up max-h-[85vh] flex flex-col">
           <div class="flex items-center justify-between mb-4">
             <div>
               <h3 class="text-lg font-semibold">🔐 账号密码</h3>
@@ -52,11 +52,21 @@
                 <span class="chip text-[10px] ml-auto">{{ creds.length }} 组</span>
               </div>
               <div v-for="c in creds" :key="c.id" class="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/60 dark:bg-slate-700/60 mb-1">
-                <span class="text-sm flex-1 truncate">{{ c.username || '(无用户名)' }}</span>
-                <code class="text-xs font-mono bg-slate-100 dark:bg-slate-700 px-2 py-0.5 rounded select-all cursor-pointer" 
-                      @click="reveal(c)">{{ revealed[c.id] || '••••••••' }}</code>
-                <button @click="reveal(c)" class="text-xs hover:text-accent">{{ revealed[c.id] ? '🙈' : '👁️' }}</button>
-                <button @click="del(host, c.id)" class="text-red-400 hover:text-red-600 text-xs">✕</button>
+                <!-- 编辑态：密码留空表示不修改 -->
+                <template v-if="editingId === c.id">
+                  <input v-model="editForm.username" class="input flex-1 text-sm py-1" placeholder="用户名" />
+                  <input v-model="editForm.password" type="password" class="input flex-1 text-sm py-1" placeholder="新密码（留空不改）" />
+                  <button @click="saveEdit(host, c.id)" class="btn-accent text-xs px-2 py-1">保存</button>
+                  <button @click="cancelEdit" class="text-xs px-2 py-1 text-slate-400 hover:text-slate-600">取消</button>
+                </template>
+                <template v-else>
+                  <span class="text-sm flex-1 truncate">{{ c.username || '(无用户名)' }}</span>
+                  <code class="text-xs font-mono bg-slate-100 dark:bg-slate-700 px-2 py-0.5 rounded select-all cursor-pointer" 
+                        @click="reveal(c)">{{ revealed[c.id] || '••••••••' }}</code>
+                  <button @click="reveal(c)" class="text-xs hover:text-accent" :title="revealed[c.id] ? '隐藏密码' : '显示密码'">{{ revealed[c.id] ? '🙈' : '👁️' }}</button>
+                  <button @click="startEdit(c)" class="text-xs text-slate-400 hover:text-accent" title="编辑">✎</button>
+                  <button @click="del(host, c.id)" class="text-red-400 hover:text-red-600 text-xs" title="删除">✕</button>
+                </template>
               </div>
             </div>
           </div>
@@ -146,6 +156,32 @@ async function del(host, id) {
   if (!confirm('删除此凭证？')) return
   await window.api.invoke('cred:delete', host, id)
   await loadList()
+}
+
+// ---- 编辑（cred:update，后端实现但此前没有入口）----
+const editingId = ref('')
+const editForm = ref({ username: '', password: '' })
+
+function startEdit(c) {
+  editingId.value = c.id
+  editForm.value = { username: c.username || '', password: '' }
+}
+function cancelEdit() {
+  editingId.value = ''
+  editForm.value = { username: '', password: '' }
+}
+async function saveEdit(host, id) {
+  const patch = { username: editForm.value.username }
+  // 密码留空 = 保持原密码不变
+  if (editForm.value.password) patch.password = editForm.value.password
+  const r = await window.api.invoke('cred:update', host, id, patch)
+  if (!r) {
+    window.$toast && window.$toast('保存失败，未找到该凭证', 'error')
+    return
+  }
+  cancelEdit()
+  await loadList()
+  window.$toast && window.$toast('已更新', 'success')
 }
 </script>
 

@@ -3,7 +3,7 @@
     <transition name="fade">
       <div v-if="modelValue" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm"
            @click.self="close">
-        <div class="w-full max-w-lg glass rounded-2xl shadow-glass p-5 animate-slide-up max-h-[90vh] overflow-y-auto">
+        <div class="w-full max-w-lg glass rounded-lg shadow-glass p-5 animate-slide-up max-h-[90vh] overflow-y-auto">
           <div class="flex items-center justify-between mb-4">
             <h3 class="text-lg font-semibold">{{ form.id ? '编辑书签' : '新建书签' }}</h3>
             <button @click="close" class="text-slate-400 hover:text-slate-600 text-xl leading-none">×</button>

@@ -8,6 +8,8 @@
   </head>
   <body>
     <div id="app"></div>
+    <!-- 浏览器演示模式的降级实现由 src/main.js 首行 import 引入（此处不能用裸 <script src>，
+         否则生产构建后仍指向不存在的 /src/... 路径导致 404） -->
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

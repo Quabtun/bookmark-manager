@@ -1,5 +1,5 @@
 <template>
-  <div class="h-screen flex flex-col">
+  <div class="h-full flex flex-col bg-theme">
     <div class="px-5 py-3 bg-[var(--surface-base)] border-b border-[var(--stroke-subtle)] flex items-center gap-3">
       <router-link to="/" custom v-slot="{ navigate }">
         <button @click="navigate" class="btn-ghost">← 返回</button>
@@ -11,19 +11,21 @@
       <div class="max-w-2xl mx-auto space-y-5">
 
         <!-- 外观 / 主题 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🎨 主题</h3>
           <div class="grid grid-cols-3 gap-2.5">
             <button v-for="t in themes" :key="t.key"
                     @click="setTheme(t.key)"
                     @mouseenter="enterThemePreview(t.key)"
                     @mouseleave="leaveThemePreview()"
-                    :class="['relative flex flex-col items-center gap-1.5 p-3 rounded-xl border-2 transition-all duration-200 text-sm overflow-hidden',
-                      s.theme === t.key ? 'shadow-md' : 'border-transparent hover:border-slate-300 dark:hover:border-slate-600']"
+                    :class="['relative flex flex-col items-center gap-2 p-3 rounded-lg border-2 transition-all duration-200 text-sm overflow-hidden',
+                      s.theme === t.key ? 'shadow-card' : 'border-transparent hover:border-[var(--stroke-strong)]']"
                     :style="s.theme === t.key ? { borderColor: 'var(--accent-500)' } : {}">
               <!-- 渐变背景预览 -->
-              <div class="absolute inset-0 opacity-30 rounded-xl" :style="{ background: t.gradient || '' }"></div>
-              <span class="text-2xl relative z-10">{{ t.icon }}</span>
+              <div class="absolute inset-0 opacity-30 rounded-lg" :style="{ background: t.gradient || '' }"></div>
+              <!-- 主题色卡：Win11 风格用色样代替装饰 emoji -->
+              <span class="w-9 h-9 rounded-full border border-[var(--stroke-strong)] shadow-sm relative z-10"
+                    :style="{ background: t.accentColor || (t.colors && t.colors[0]) || 'var(--accent-500)' }"></span>
               <span class="text-xs font-medium relative z-10">{{ t.name }}</span>
               <!-- 色条 -->
               <div class="flex gap-0.5 h-1.5 w-full rounded-full overflow-hidden relative z-10">
@@ -40,7 +42,7 @@
         </section>
 
         <!-- 自定义强调色 -->
-        <section v-if="s.theme === 'custom'" class="glass rounded-2xl p-5">
+        <section v-if="s.theme === 'custom'" class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🎨 自定义强调色</h3>
           <p class="text-xs text-slate-400 mb-3">选择一个自定义的强调色来替换默认主题色</p>
           <div class="flex items-center gap-3">
@@ -51,7 +53,7 @@
         </section>
 
         <!-- 默认浏览器 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🌐 默认浏览器</h3>
           <p class="text-xs text-slate-400 mb-3">双击书签时使用</p>
           <div class="grid grid-cols-2 gap-2 mb-3">
@@ -71,7 +73,7 @@
         </section>
 
         <!-- 预览缓存 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🖼️ 预览缓存</h3>
           <p class="text-xs text-slate-400 mb-3">超过上限时自动清理最久未访问的预览图片（保留文字元数据）</p>
           <div class="flex items-center gap-3 mb-2">
@@ -86,7 +88,7 @@
         </section>
 
         <!-- GeoIP -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">📍 服务器定位</h3>
           <p class="text-xs text-slate-400 mb-3">离线库查询不出网；支持一键下载默认库并在线更新。</p>
           <div class="space-y-2 mb-3">
@@ -153,7 +155,7 @@
         </section>
 
         <!-- 代理 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🔗 代理</h3>
           <p class="text-xs text-slate-400 mb-3">代理用于书签校验、更新检查与更新包下载（适用于网络受限环境）</p>
           <label class="flex items-center gap-2 text-sm cursor-pointer mb-3">
@@ -175,7 +177,7 @@
         </section>
 
         <!-- 自动校验 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🩺 自动校验</h3>
           <label class="flex items-center gap-2 text-sm cursor-pointer mb-2">
             <input type="checkbox" v-model="s.autoValidate.onStartup" @change="save" class="w-4 h-4" />
@@ -191,7 +193,7 @@
         </section>
 
         <!-- 数据 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">💾 数据</h3>
           <div class="space-y-2 mb-3">
             <div class="flex items-center gap-2 text-sm">
@@ -207,7 +209,7 @@
         </section>
 
         <!-- 工作区 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">📂 工作区</h3>
           <p class="text-xs text-slate-400 mb-3">快速切换不同数据目录，每个工作区有独立的书签和分类数据。</p>
           <div class="flex gap-2 mb-3">
@@ -230,7 +232,7 @@
         </section>
 
         <!-- 快捷键 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">⌨️ 快捷键</h3>
           <div class="space-y-2">
             <div v-for="shortcut in shortcuts" :key="shortcut.key" class="flex items-center justify-between py-1.5">
@@ -246,7 +248,7 @@
         </section>
 
         <!-- 自动备份 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">📦 自动备份</h3>
           <div class="space-y-2 mb-3">
             <div class="flex items-center gap-2 text-sm">
@@ -283,7 +285,7 @@
         </section>
 
         <!-- 应用锁定 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🔐 应用锁定</h3>
           <p class="text-xs text-slate-400 mb-3">设置主密码后，每次启动应用需输入密码才能进入。密码使用 PBKDF2+SHA-256 加密存储。</p>
           <div class="space-y-3">
@@ -312,7 +314,7 @@
         </section>
 
         <!-- 智能文件夹管理 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🔍 智能文件夹</h3>
           <p class="text-xs text-slate-400 mb-3">管理保存的搜索条件，可从侧边栏快速访问。</p>
           <div v-if="(s.smartFolders || []).length === 0" class="text-xs text-slate-400 py-2">暂无智能文件夹，可在主界面通过侧边栏的"+"按钮创建</div>
@@ -329,7 +331,7 @@
         </section>
 
         <!-- 关于 / 版本更新 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-3 flex items-center gap-2">🔄 关于与更新</h3>
           <div class="space-y-3">
             <div class="flex items-center justify-between">
@@ -378,9 +380,11 @@
 
 <script setup>
 import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { useOverlay } from '../composables/useOverlay.js'
 import { useSettingsStore, THEME_PRESETS } from '../stores/settings.js'
 
 const store = useSettingsStore()
+const overlay = useOverlay()
 const s = store.settings  // Pinia返回的是reactive对象，不是ref，直接用s.theme而非s.value.theme
 const cacheMb = ref(null)
 const dataDirInfo = ref({ current: '', default: '' })
@@ -728,9 +732,19 @@ async function resetDataDir() {
 }
 
 // ---- 工作区 ----
-async function addWorkspace() {
-  const name = prompt('输入工作区名称：')
-  if (!name || !name.trim()) return
+// Electron 不支持原生 prompt，统一走应用内浮层输入框（P1-08）
+function addWorkspace() {
+  overlay.open('prompt', {
+    title: '新增工作区',
+    label: '工作区名称',
+    placeholder: '输入工作区名称',
+    onSubmit: (rawName) => createWorkspace(rawName)
+  })
+}
+
+async function createWorkspace(name) {
+  const trimmed = String(name || '').trim()
+  if (!trimmed) return
   const pick = await window.api.invoke('dataDir:pick')
   if (pick.canceled) return
   if (!s.workspaces) s.workspaces = []
@@ -739,9 +753,9 @@ async function addWorkspace() {
     window.$toast('该目录已存在于工作区列表中', 'warn')
     return
   }
-  s.workspaces.push({ name: name.trim(), dir: pick.path })
+  s.workspaces.push({ name: trimmed, dir: pick.path })
   await store.save({ workspaces: [...s.workspaces] })
-  window.$toast(`工作区「${name.trim()}」已添加`, 'success')
+  window.$toast(`工作区「${trimmed}」已添加`, 'success')
 }
 
 async function switchWorkspace(dir) {

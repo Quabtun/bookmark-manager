@@ -2,7 +2,7 @@
   <teleport to="body">
     <transition name="fade">
       <div v-if="modelValue" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="close">
-        <div class="w-full max-w-md glass rounded-2xl shadow-glass p-5 animate-slide-up max-h-[80vh] flex flex-col">
+        <div class="w-full max-w-md glass rounded-lg shadow-glass p-5 animate-slide-up max-h-[80vh] flex flex-col">
           <div class="flex items-center justify-between mb-4">
             <div>
               <h3 class="text-lg font-semibold">分类环境管理</h3>
@@ -44,7 +44,7 @@
           <!-- 重命名弹窗 -->
           <teleport to="body">
             <div v-if="renameDialog.visible" class="fixed inset-0 z-[400] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="renameDialog.visible = false">
-              <div class="w-72 glass rounded-2xl shadow-glass p-4 animate-pop">
+              <div class="w-72 glass rounded-lg shadow-glass p-4 animate-pop">
                 <h3 class="text-sm font-semibold mb-3">重命名环境</h3>
                 <input v-model="renameDialog.name" @keydown.enter="doRename" class="input text-sm" placeholder="环境名称" />
                 <div class="flex justify-end gap-2 mt-3">
@@ -58,7 +58,7 @@
           <!-- 新建环境弹窗 -->
           <teleport to="body">
             <div v-if="createDialog.visible" class="fixed inset-0 z-[400] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="createDialog.visible = false">
-              <div class="w-72 glass rounded-2xl shadow-glass p-4 animate-pop">
+              <div class="w-72 glass rounded-lg shadow-glass p-4 animate-pop">
                 <h3 class="text-sm font-semibold mb-3">新建环境</h3>
                 <input v-model="createDialog.name" @keydown.enter="doCreate" class="input text-sm mb-3" placeholder="环境名称" ref="createInput" />
                 <label class="flex items-center gap-2 text-xs text-slate-500 cursor-pointer mb-3">
@@ -76,7 +76,7 @@
           <!-- 镜像环境弹窗 -->
           <teleport to="body">
             <div v-if="mirrorDialog.visible" class="fixed inset-0 z-[400] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="mirrorDialog.visible = false">
-              <div class="w-72 glass rounded-2xl shadow-glass p-4 animate-pop">
+              <div class="w-72 glass rounded-lg shadow-glass p-4 animate-pop">
                 <h3 class="text-sm font-semibold mb-3">镜像当前环境</h3>
                 <input v-model="mirrorDialog.name" @keydown.enter="doMirror" class="input text-sm mb-2" placeholder="新环境名称（留空使用默认）" />
                 <p class="text-[11px] text-slate-400 mb-3">将复制当前环境的分类方案和书签映射</p>

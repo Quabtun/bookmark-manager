@@ -1,61 +1,69 @@
 <template>
   <div data-bookmark-card draggable="true"
-        @dragover.prevent="onDragOver" @dragleave="onDragLeave" @drop="onDrop"
+       @dragover.prevent="onDragOver" @dragleave="onDragLeave" @drop="onDrop"
        @dragstart="onDragStart" @dragend="onDragEnd"
-       @mouseenter="onHover" @mouseleave="onLeave"
+       @mouseenter="emit('hover', props.bm)" @mouseleave="emit('leave', props.bm)"
        @dblclick="onDblClick"
        @click="onClick"
        @contextmenu.prevent="onContext"
-    :class="['group relative rounded-lg p-3 cursor-pointer transition-all duration-150 hover:shadow-card select-none',
-             bmStore.isSelected(props.bm.id) ? 'ring-2 ring-accent bg-accent/5' : '',
-             props.focused ? 'ring-2 ring-blue-400 bg-blue-50/50 dark:bg-blue-900/20' : '',
-             'win-surface hover:border-accent/40',
-             bm.status === 'dead' ? 'opacity-60' : '']"
-     style="padding-bottom: 2.5rem;">
+       :class="['group relative rounded-[var(--radius-surface)] p-3 cursor-pointer transition-all duration-150 hover:shadow-card select-none win-surface hover:border-accent/40',
+                isSelected ? 'ring-2 ring-accent bg-[var(--surface-selected)]' : '',
+                props.focused ? 'ring-2 ring-[var(--accent-400)]' : '',
+                props.bm.status === 'dead' ? 'opacity-60' : '']">
     <!-- 置顶星标 -->
-    <button draggable="false" @click.stop="bmStore.togglePin(props.bm.id)" class="absolute top-2.5 left-3 text-lg opacity-0 group-hover:opacity-100 transition-opacity z-10" :class="props.bm.pinned ? 'opacity-100' : ''" :title="props.bm.pinned ? '取消置顶' : '置顶'">
+    <button draggable="false" @click.stop="emit('pin', props.bm.id)"
+            class="absolute top-2.5 left-3 text-lg opacity-0 group-hover:opacity-100 transition-opacity z-10"
+            :class="props.bm.pinned ? 'opacity-100' : ''"
+            :title="props.bm.pinned ? '取消置顶' : '置顶'">
       {{ props.bm.pinned ? '⭐' : '☆' }}
     </button>
     <!-- 状态点 -->
-    <span :class="['absolute top-3 right-3 w-2.5 h-2.5 rounded-full ring-2 ring-white/70 dark:ring-slate-800', statusColor]"
+    <span class="status-dot absolute top-3 right-3 ring-2 ring-[var(--surface-base)]" :class="'status-dot-' + (props.bm.status || 'unknown')"
           :title="statusText"></span>
 
-    <!-- 网页截图缩略图（有截图时显示为卡片顶部 banner） -->
-    <div v-if="screenshotUrl" class="relative -mx-3 -mt-3 mb-3 h-32 overflow-hidden rounded-t-lg bg-slate-100 dark:bg-slate-800">
-      <img :src="screenshotUrl" class="w-full h-full object-cover object-top" @error="onScreenshotError" loading="lazy" />
-      <!-- 截图加载中遮罩 -->
-      <div v-if="capturing" class="absolute inset-0 flex items-center justify-center bg-slate-200/60 dark:bg-slate-900/60">
-        <span class="text-xs text-slate-500 animate-pulse">截图生成中…</span>
+    <!-- 网页截图缩略图 -->
+    <div v-if="screenshotUrl" class="relative -mx-3 -mt-3 mb-3 h-32 overflow-hidden rounded-t-[var(--radius-surface)] bg-[var(--surface-subtle)]">
+      <img :src="screenshotUrl" class="w-full h-full object-cover object-top" @error="onScreenshotError" loading="lazy" alt="" />
+      <div v-if="capturing" class="absolute inset-0 flex items-center justify-center bg-[var(--surface-base)]/80">
+        <span class="text-xs text-[var(--text-secondary)] animate-pulse">截图生成中…</span>
       </div>
+      <!-- 删除截图（screenshot:delete，此前后端有实现但无入口） -->
+      <button @click.stop="deleteShot"
+              class="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-[var(--surface-base)]/85 hover:bg-red-500 hover:text-white text-[11px] leading-none shadow-card transition"
+              title="删除截图">✕</button>
     </div>
 
     <div class="flex items-start gap-3">
-      <!-- 图标（无截图时作为主图标，有截图时缩小为辅助标识） -->
-      <div :class="['rounded-xl bg-white dark:bg-slate-700 flex items-center justify-center shrink-0 overflow-hidden shadow-sm ring-1 ring-black/5',
-                     screenshotUrl ? 'w-7 h-7' : 'w-10 h-10']">
-        <img v-if="faviconUrl" :src="faviconUrl" :class="screenshotUrl ? 'w-4 h-4 object-contain' : 'w-6 h-6 object-contain'" @error="onImgError" />
+      <!-- 图标 -->
+      <div :class="['rounded-xl bg-[var(--surface-base)] flex items-center justify-center shrink-0 overflow-hidden ring-1 ring-[var(--stroke-subtle)]',
+                     screenshotUrl ? 'w-7 h-7' : (dense ? 'w-8 h-8' : 'w-10 h-10')]">
+        <img v-if="faviconUrl" :src="faviconUrl" :class="screenshotUrl ? 'w-4 h-4 object-contain' : 'w-6 h-6 object-contain'" @error="onImgError" alt="" />
         <span v-else :class="screenshotUrl ? 'text-xs font-semibold' : 'text-lg font-semibold'"
               :style="{ color: letterColor }">{{ letter }}</span>
       </div>
 
       <div class="flex-1 min-w-0">
-        <div class="font-medium text-sm truncate" :title="bm.title">{{ bm.title || bm.url }}</div>
-        <div class="text-xs text-slate-400 truncate" :title="bm.url">{{ host }}</div>
-        <div v-if="bm.description" class="text-xs text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">{{ bm.description }}</div>
+        <div class="font-medium text-sm truncate" :title="props.bm.title">{{ props.bm.title || props.bm.url }}</div>
+        <div v-if="!dense" class="text-xs text-[var(--text-tertiary)] truncate" :title="props.bm.url">{{ host }}</div>
+        <div v-if="props.bm.description && showRich" class="text-xs text-[var(--text-secondary)] mt-1 line-clamp-2">{{ props.bm.description }}</div>
       </div>
 
       <!-- 截图操作按钮 -->
-      <button v-if="!screenshotUrl" @click.stop="captureShot" class="shrink-0 w-7 h-7 rounded-lg bg-white/60 dark:bg-slate-700/60 hover:bg-accent hover:text-white text-xs shadow-sm transition" title="生成网页截图">📷</button>
-      <button v-else @click.stop="recaptureShot" class="shrink-0 w-7 h-7 rounded-lg bg-white/60 dark:bg-slate-700/60 hover:bg-accent hover:text-white text-xs shadow-sm transition" title="重新截图">🔄</button>
+      <button v-if="!screenshotUrl && !dense" @click.stop="captureShot"
+              class="shrink-0 w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card transition"
+              title="生成网页截图">📷</button>
+      <button v-else-if="!dense" @click.stop="recaptureShot"
+              class="shrink-0 w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card transition"
+              title="重新截图">🔄</button>
     </div>
 
     <!-- 底部标签 -->
-    <div class="flex items-center gap-1.5 mt-2.5 flex-wrap">
+    <div v-if="showRich" class="flex items-center gap-1.5 mt-2.5 flex-wrap">
       <span v-if="cat" class="chip" :style="{ background: cat.color + '22', color: cat.color }">
         {{ cat.icon }} {{ cat.name }}
       </span>
-      <span v-if="bm.manualSet" class="chip" title="手动分类">✋ 手动</span>
-      <span v-if="bm.tags && bm.tags.length" v-for="t in bm.tags.slice(0,2)" :key="t" class="chip">#{{ t }}</span>
+      <span v-if="props.bm.manualSet" class="chip" title="手动分类">✋ 手动</span>
+      <span v-if="props.bm.tags && props.bm.tags.length" v-for="t in props.bm.tags.slice(0,2)" :key="t" class="chip">#{{ t }}</span>
       <span v-if="geoText" class="chip" :title="geoTextFull">📍 {{ geoText }}</span>
       <span v-if="readStatusLabel" class="chip" :class="readStatusChipClass">{{ readStatusLabel }}</span>
     </div>
@@ -74,15 +82,15 @@
                   @click.stop
                   @dblclick.stop
                   @contextmenu.stop
-                  class="w-full text-xs bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 rounded-lg px-2 py-1 resize-none focus:outline-none focus:ring-1 focus:ring-accent overflow-hidden"
+                  class="w-full text-xs bg-[var(--surface-base)] border border-[var(--stroke-strong)] rounded-[var(--radius-control)] px-2 py-1 resize-none focus:outline-none focus:ring-1 ring-accent overflow-hidden"
                   rows="1"
                   placeholder="输入备注… Shift+Enter 换行"></textarea>
       </div>
       <div v-else @click="startEditNotes"
-           :title="bm.notes"
+           :title="props.bm.notes"
            class="cursor-pointer text-xs break-words whitespace-pre-wrap leading-snug max-h-16 overflow-hidden"
-           :class="bm.notes ? 'text-slate-500 dark:text-slate-400' : 'text-slate-300 dark:text-slate-600 hover:text-slate-400'">
-        {{ bm.notes ? bm.notes : '+ 备注' }}
+           :class="props.bm.notes ? 'text-[var(--text-secondary)]' : 'text-[var(--text-tertiary)] opacity-70'">
+        {{ props.bm.notes ? props.bm.notes : '+ 备注' }}
       </div>
     </div>
 
@@ -90,54 +98,72 @@
     <div class="absolute bottom-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition z-30"
          @click.stop @dblclick.stop @mousedown.stop @mouseup.stop
          @contextmenu.stop @dragstart.stop @dragend.stop>
-      <button draggable="false" @click.stop="toggleReadStatus" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-amber-500 hover:text-white text-xs shadow" :class="currentReadStatus === 'done' ? 'bg-green-100 dark:bg-green-900/40' : currentReadStatus === 'reading' ? 'bg-blue-100 dark:bg-blue-900/40' : ''" :title="readStatusTooltip">{{ readStatusIcon }}</button>
-      <button draggable="false" @click.stop="$emit('edit', bm)" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-accent hover:text-white text-xs shadow" title="编辑">✏️</button>
-      <button draggable="false" @click.stop="$emit('validate', bm)" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-accent hover:text-white text-xs shadow" title="重新校验">🩺</button>
-      <button draggable="false" @click.stop="$emit('geo', bm)" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-accent hover:text-white text-xs shadow" title="服务器位置">📍</button>
+      <button draggable="false" @click.stop="toggleReadStatus"
+              class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card"
+              :class="currentReadStatus === 'done' ? 'chip-ok' : currentReadStatus === 'reading' ? 'chip-info' : ''"
+              :title="readStatusTooltip">{{ readStatusIcon }}</button>
+      <button draggable="false" @click.stop="emit('edit', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card" title="编辑">✏️</button>
+      <button draggable="false" @click.stop="emit('validate', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card" title="重新校验">🩺</button>
+      <button draggable="false" @click.stop="emit('geo', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card" title="服务器位置">📍</button>
       <!-- 回收站/归档视图下用恢复按钮替代归档/删除 -->
-      <template v-if="bm.recycled">
-        <button draggable="false" @click.stop="$emit('restore', bm)" class="w-7 h-7 rounded-lg bg-green-100 dark:bg-green-900/40 hover:bg-green-500 hover:text-white text-xs shadow" title="还原（恢复到书签列表）">↩️</button>
-        <button draggable="false" @click.stop="$emit('delete', bm)" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-red-500 hover:text-white text-xs shadow" title="永久删除">✕</button>
+      <template v-if="props.bm.recycled">
+        <button draggable="false" @click.stop="emit('restore', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] chip-ok hover:bg-accent hover:text-white text-xs shadow-card" title="还原（恢复到书签列表）">↩️</button>
+        <button draggable="false" @click.stop="emit('delete', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card" title="永久删除">✕</button>
       </template>
-      <template v-else-if="bm.archived">
-        <button draggable="false" @click.stop="$emit('unarchive', bm)" class="w-7 h-7 rounded-lg bg-green-100 dark:bg-green-900/40 hover:bg-green-500 hover:text-white text-xs shadow" title="还原（取消归档）">↩️</button>
-        <button draggable="false" @click.stop="$emit('delete', bm)" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-red-500 hover:text-white text-xs shadow" title="永久删除">✕</button>
+      <template v-else-if="props.bm.archived">
+        <button draggable="false" @click.stop="emit('unarchive', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] chip-ok hover:bg-accent hover:text-white text-xs shadow-card" title="还原（取消归档）">↩️</button>
+        <button draggable="false" @click.stop="emit('delete', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card" title="永久删除">✕</button>
       </template>
       <template v-else>
-        <button draggable="false" @click.stop="$emit('archive', bm)" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-amber-500 hover:text-white text-xs shadow" title="归档">📦</button>
-        <button draggable="false" @click.stop="$emit('delete', bm)" class="w-7 h-7 rounded-lg bg-white/80 dark:bg-slate-700/80 hover:bg-red-500 hover:text-white text-xs shadow" title="删除">✕</button>
+        <button draggable="false" @click.stop="emit('archive', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card" title="归档">📦</button>
+        <button draggable="false" @click.stop="emit('delete', props.bm)" class="w-7 h-7 rounded-[var(--radius-control)] bg-[var(--surface-hover)] hover:bg-accent hover:text-white text-xs shadow-card" title="删除">✕</button>
       </template>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useCategoriesStore } from '../stores/categories.js'
 import { useBookmarksStore } from '../stores/bookmarks.js'
 import { useUiStore } from '../stores/ui.js'
 
-const props = defineProps({ bm: Object, viewMode: String, focused: Boolean })
-const emit = defineEmits(['edit', 'validate', 'geo', 'delete', 'open', 'hover', 'leave', 'context', 'reorder', 'dragOver', 'dragLeave', 'archive', 'quickNote'])
+const props = defineProps({
+  bm: { type: Object, required: true },
+  /** 布局模式：detail|iconS|iconM|iconL|tile|list|content —— 控制信息密度 */
+  layout: { type: String, default: 'detail' },
+  /** 键盘导航焦点项 */
+  focused: { type: Boolean, default: false },
+  /** 是否选中（未显式传入时回落到全局 activeSide 视图） */
+  selected: { type: Boolean, default: undefined }
+})
+
+const emit = defineEmits([
+  'open', 'click', 'toggle', 'pin', 'context', 'hover', 'leave',
+  'edit', 'validate', 'geo', 'archive', 'unarchive', 'restore', 'delete',
+  'reorder', 'quick-note'
+])
 
 const cats = useCategoriesStore()
 const bmStore = useBookmarksStore()
 const ui = useUiStore()
 
 const faviconUrl = ref(null)
-const imgError = ref(false)
 const screenshotUrl = ref(null)
 const capturing = ref(false)
+
+/** 紧凑布局（并行排列 / 列表）不再显示标签与描述 */
+const dense = computed(() => props.layout === 'iconS' || props.layout === 'list')
+/** 富信息布局才显示描述与标签 */
+const showRich = computed(() => !dense.value)
 
 const cat = computed(() => cats.byId[props.bm.categoryId])
 const host = computed(() => { try { return new URL(props.bm.url).hostname } catch { return props.bm.url } })
 const letter = computed(() => (props.bm.title || host.value || '?').charAt(0).toUpperCase())
-const letterColor = computed(() => cat.value?.color || '#64748b')
+const letterColor = computed(() => cat.value?.color || 'var(--text-secondary)')
 
-const statusColor = computed(() => ({
-  ok: 'bg-green-500', redirect: 'bg-blue-400', warn: 'bg-amber-400',
-  dead: 'bg-red-500', unknown: 'bg-slate-300'
-}[props.bm.status || 'unknown']))
+const isSelected = computed(() => (props.selected === undefined ? bmStore.isSelected(props.bm.id) : props.selected))
+
 const statusText = computed(() => ({
   ok: '正常', redirect: '跳转', warn: '异常', dead: '失效', unknown: '未检查'
 }[props.bm.status || 'unknown']))
@@ -155,26 +181,15 @@ const geoTextFull = computed(() => {
 })
 
 async function loadFavicon() {
-  imgError.value = false
-  if (props.bm.favicon) {
-    faviconUrl.value = await ui.getFavicon(props.bm.favicon)
-  } else {
-    faviconUrl.value = null
-  }
+  faviconUrl.value = props.bm.favicon ? await ui.getFavicon(props.bm.favicon) : null
 }
 watch(() => props.bm.favicon, loadFavicon, { immediate: true })
 
-// 加载网页截图
 async function loadScreenshot() {
-  if (props.bm.screenshot) {
-    screenshotUrl.value = await ui.getScreenshot(props.bm.url)
-  } else {
-    screenshotUrl.value = null
-  }
+  screenshotUrl.value = props.bm.screenshot ? await ui.getScreenshot(props.bm.url) : null
 }
 watch(() => props.bm.screenshot, loadScreenshot, { immediate: true })
 
-// 手动触发截图
 async function captureShot() {
   capturing.value = true
   try {
@@ -187,17 +202,26 @@ async function captureShot() {
   capturing.value = false
 }
 
-// 重新截图（先清除缓存再重新捕获）
 async function recaptureShot() {
   ui.clearScreenshot(props.bm.url)
   await captureShot()
+}
+
+/** 删除本条书签的网页截图（磁盘文件 + 缓存 + 书签字段） */
+async function deleteShot() {
+  try {
+    await window.api.invoke('screenshot:delete', props.bm.url)
+  } catch { /* 后端失败也要清掉本地展示 */ }
+  ui.clearScreenshot(props.bm.url)
+  screenshotUrl.value = null
+  await bmStore.update(props.bm.id, { screenshot: '' }).catch(() => {})
 }
 
 function onScreenshotError() {
   screenshotUrl.value = null
 }
 
-// 自动检测服务器位置（不直接修改 props，通过 store 更新）
+/** 自动补全服务器位置（不直接改 props，走 store 更新） */
 async function autoGeoLookup() {
   if (props.bm.geo) return
   try {
@@ -206,7 +230,8 @@ async function autoGeoLookup() {
   } catch { /* 静默失败 */ }
 }
 autoGeoLookup()
-function onImgError() { imgError.value = true; faviconUrl.value = null }
+
+function onImgError() { faviconUrl.value = null }
 
 function onDragStart(e) {
   window.__dragBookmarkId = props.bm.id
@@ -214,18 +239,8 @@ function onDragStart(e) {
   e.dataTransfer.setData('text/bookmark-id', props.bm.id)
   e.dataTransfer.setData('text/plain', `bookmark:${props.bm.id}:${props.bm.categoryId || ''}`)
 }
-
-function onDragOver(e) {
-  e.preventDefault()
-  e.dataTransfer.dropEffect = 'move'
-  // 通知父组件高亮放置位置
-  emit('dragOver', props.bm.id, 'before')
-}
-
-function onDragLeave() {
-  emit('dragLeave', props.bm.id)
-}
-
+function onDragOver(e) { e.preventDefault(); e.dataTransfer.dropEffect = 'move' }
+function onDragLeave() { /* 由 BookmarkGrid / 父层决定是否高亮，此处无需透出 */ }
 function onDrop(e) {
   e.preventDefault()
   const draggedId = window.__dragBookmarkId
@@ -233,21 +248,11 @@ function onDrop(e) {
   if (draggedId && draggedId !== props.bm.id) {
     emit('reorder', { dragId: draggedId, dropId: props.bm.id, position: 'before' })
   }
-  emit('dragLeave', props.bm.id)
 }
 function onDragEnd() { window.__dragBookmarkId = null }
 
-function onHover() {
-  // 延迟由 HomeView.onHover 控制（300ms），这里直接转发避免双重计时
-  emit('hover', props.bm)
-}
-function onLeave() {
-  emit('leave', props.bm)
-}
-
 function onDblClick(e) {
-  // 双击：内部 WebPreview 预览（自动打开/激活右侧预览栏）
-  // Ctrl/Cmd+双击：跳外部默认浏览器
+  // 双击：内部预览；Ctrl/Cmd+双击：外部浏览器
   e.preventDefault()
   if (e && (e.ctrlKey || e.metaKey)) {
     bmStore.recordOpen(props.bm.id)
@@ -258,13 +263,30 @@ function onDblClick(e) {
   emit('open', props.bm)
 }
 
+const instance = getCurrentInstance()
+
+/**
+ * 父层是否已注册某事件监听（用于给未提供 handler 的使用方兜底）。
+ * @param {string} name
+ * @returns {boolean}
+ */
+function hasListener(name) {
+  const nodeProps = instance?.vnode?.props || {}
+  const handlerKey = 'on' + name.charAt(0).toUpperCase() + name.slice(1)
+  return typeof nodeProps[handlerKey] === 'function'
+}
+
 function onClick(e) {
-  // Ctrl/Cmd+单击 → 多选切换（原有行为）
+  // 把原始修饰键状态交给父层处理（Ctrl 加选 / Shift 范围选 / 普通点击打开详情）
+  if (hasListener('click')) {
+    emit('click', { bm: props.bm, ctrl: e.ctrlKey, shift: e.shiftKey, meta: e.metaKey })
+    return
+  }
+  // 兜底（未被编排层接管时）：保留旧的 Ctrl 切换 / Shift 范围选行为
   if (e && (e.ctrlKey || e.metaKey)) {
     bmStore.toggleSelect(props.bm.id)
     return
   }
-  // Shift+单击 → 范围选择（从最近点击的锚点到当前）
   if (e && e.shiftKey) {
     const all = bmStore.bookmarks.filter((b) => !b.recycled && !b.archived).map((b) => b.id)
     const last = bmStore.__lastClickedId || props.bm.id
@@ -273,26 +295,23 @@ function onClick(e) {
     if (a !== -1 && b !== -1) {
       const [lo, hi] = a < b ? [a, b] : [b, a]
       const next = new Set(bmStore.selected)
-      for (let i = lo; i <= hi; i++) next.add(all[i])
+      for (let i = lo; i <= hi; i += 1) next.add(all[i])
       bmStore.selected = next
     }
     bmStore.__lastClickedId = props.bm.id
-    return
   }
-  // 普通单击 → 不再切换选中，避免误触
-  // （保留 Ctrl/Cmd 切换与 Shift 范围选择）
 }
+
 function onContext(e) {
   emit('context', props.bm, e)
 }
 
-// 阅读状态
+// ---- 阅读状态 ----
 const READ_STATUS_CYCLE = ['unread', 'reading', 'done']
 const currentReadStatus = computed(() => props.bm.readStatus || 'unread')
 const readStatusIcon = computed(() => {
   const s = currentReadStatus.value
   if (s === 'done') return '✅'
-  if (s === 'reading') return '📖'
   return '📖'
 })
 const readStatusTooltip = computed(() => {
@@ -309,18 +328,16 @@ const readStatusLabel = computed(() => {
 })
 const readStatusChipClass = computed(() => {
   const s = currentReadStatus.value
-  if (s === 'done') return 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-400'
-  if (s === 'reading') return 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-400'
+  if (s === 'done') return 'chip-ok'
+  if (s === 'reading') return 'chip-info'
   return ''
 })
-
 function toggleReadStatus() {
   const idx = READ_STATUS_CYCLE.indexOf(currentReadStatus.value)
-  const next = READ_STATUS_CYCLE[(idx + 1) % READ_STATUS_CYCLE.length]
-  bmStore.setReadStatus(props.bm.id, next)
+  bmStore.setReadStatus(props.bm.id, READ_STATUS_CYCLE[(idx + 1) % READ_STATUS_CYCLE.length])
 }
 
-// 快速备注
+// ---- 快速备注 ----
 const editingNotes = ref(false)
 const tempNotes = ref('')
 const notesTextarea = ref(null)
@@ -331,11 +348,7 @@ function startEditNotes() {
   nextTick(() => {
     autoresize()
     notesTextarea.value?.focus()
-    // 将光标移到末尾
-    if (notesTextarea.value) {
-      const ta = notesTextarea.value
-      ta.selectionStart = ta.selectionEnd = ta.value.length
-    }
+    if (notesTextarea.value) notesTextarea.value.selectionStart = notesTextarea.value.selectionEnd = notesTextarea.value.value.length
   })
 }
 
@@ -365,16 +378,22 @@ function saveNotes() {
   editingNotes.value = false
   const newNotes = tempNotes.value.trim()
   if (newNotes !== (props.bm.notes || '')) {
-    emit('quickNote', { id: props.bm.id, notes: newNotes })
+    emit('quick-note', { id: props.bm.id, notes: newNotes })
   }
 }
 
-// 监听 favicon 更新事件（组件卸载时清理，避免泄漏）
 function onFaviconUpdated(e) {
   if (e.detail.id === props.bm.id) {
     bmStore.update(props.bm.id, { favicon: e.detail.favicon }).catch(() => {})
     ui.clearFavicon(e.detail.favicon)
     loadFavicon()
+  }
+}
+function onScreenshotUpdated(e) {
+  if (e.detail.id === props.bm.id) {
+    bmStore.update(props.bm.id, { screenshot: e.detail.screenshot }).catch(() => {})
+    ui.clearScreenshot(props.bm.url)
+    loadScreenshot()
   }
 }
 onMounted(() => {
@@ -385,15 +404,6 @@ onUnmounted(() => {
   window.removeEventListener('favicon-updated', onFaviconUpdated)
   window.removeEventListener('screenshot-updated', onScreenshotUpdated)
 })
-
-// 监听截图更新事件
-function onScreenshotUpdated(e) {
-  if (e.detail.id === props.bm.id) {
-    bmStore.update(props.bm.id, { screenshot: e.detail.screenshot }).catch(() => {})
-    ui.clearScreenshot(props.bm.url)
-    loadScreenshot()
-  }
-}
 </script>
 
 <style scoped>

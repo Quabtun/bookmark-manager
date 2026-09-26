@@ -1,34 +1,34 @@
 <template>
-  <div class="h-screen flex flex-col bg-theme">
+  <div class="h-full flex flex-col bg-theme">
     <!-- 顶栏 -->
     <div class="px-5 py-3 bg-[var(--surface-base)] border-b border-[var(--stroke-subtle)] flex items-center gap-3">
       <router-link to="/" custom v-slot="{ navigate }">
         <button @click="navigate" class="btn-ghost">← 返回</button>
       </router-link>
       <h2 class="text-lg font-semibold">📊 统计仪表盘</h2>
-      <span class="text-xs text-slate-400 ml-auto">{{ totalBookmarks }} 个书签</span>
+      <span class="text-xs text-[var(--text-tertiary)] ml-auto">{{ totalBookmarks }} 个书签</span>
     </div>
 
     <div class="flex-1 overflow-y-auto p-6">
       <div class="max-w-4xl mx-auto space-y-6">
 
         <!-- 1. 分类分布 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-4">📁 分类分布</h3>
           <div class="space-y-2.5" v-if="categoryStats.length > 0">
             <div v-for="cat in categoryStats" :key="cat.id" class="flex items-center gap-3">
-              <span class="w-24 text-sm truncate text-right text-slate-600 dark:text-slate-300">{{ cat.icon }} {{ cat.name }}</span>
-              <div class="flex-1 h-6 bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
+              <span class="w-24 text-sm truncate text-right text-[var(--text-secondary)]">{{ cat.icon }} {{ cat.name }}</span>
+              <div class="flex-1 h-6 bg-[var(--surface-hover)] rounded-full overflow-hidden">
                 <div class="h-full rounded-full transition-all duration-500" :style="{ width: cat.percent + '%', background: cat.color || 'var(--accent-500)' }"></div>
               </div>
-              <span class="w-20 text-xs text-slate-500 text-right">{{ cat.count }} ({{ cat.percent }}%)</span>
+              <span class="w-20 text-xs text-[var(--text-tertiary)] text-right">{{ cat.count }} ({{ cat.percent }}%)</span>
             </div>
           </div>
-          <div v-else class="text-sm text-slate-400 text-center py-4">暂无数据</div>
+          <div v-else class="text-sm text-[var(--text-tertiary)] text-center py-4">暂无数据</div>
         </section>
 
         <!-- 2. 状态分布 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-4">🩺 状态分布</h3>
           <div class="flex flex-wrap justify-center gap-6" v-if="totalBookmarks > 0">
             <div v-for="st in statusStats" :key="st.key" class="flex flex-col items-center gap-1">
@@ -41,22 +41,22 @@
                         transform="rotate(-90 40 40)" />
               </svg>
               <span class="text-2xl font-bold" :style="{ color: st.color }">{{ st.count }}</span>
-              <span class="text-xs text-slate-400">{{ st.label }}</span>
+              <span class="text-xs text-[var(--text-tertiary)]">{{ st.label }}</span>
             </div>
           </div>
-          <div v-else class="text-sm text-slate-400 text-center py-4">暂无数据</div>
+          <div v-else class="text-sm text-[var(--text-tertiary)] text-center py-4">暂无数据</div>
         </section>
 
         <!-- 3. 添加趋势 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-4">📈 添加趋势（最近 12 个月）</h3>
           <div v-if="monthlyTrend.length > 0" class="relative" style="height: 200px;">
             <svg :width="chartWidth" :height="200" class="w-full h-full" preserveAspectRatio="none" :viewBox="'0 0 ' + chartWidth + ' 200'">
               <!-- Y轴网格线 -->
               <line v-for="n in 5" :key="'grid-'+n" :x1="40" :y1="10 + (n-1)*45" :x2="chartWidth - 10" :y2="10 + (n-1)*45"
-                    stroke="#e2e8f0" stroke-width="0.5" class="dark:stroke-slate-700" />
+                    stroke="var(--stroke-subtle)" stroke-width="0.5" />
               <!-- Y轴标签 -->
-              <text v-for="n in 5" :key="'label-'+n" :x="35" :y="14 + (n-1)*45" text-anchor="end" font-size="10" fill="#94a3b8">
+              <text v-for="n in 5" :key="'label-'+n" :x="35" :y="14 + (n-1)*45" text-anchor="end" font-size="10" fill="var(--text-tertiary)">
                 {{ Math.round(maxTrend - (n-1) * (maxTrend / 4)) }}
               </text>
               <!-- 折线 -->
@@ -67,47 +67,47 @@
               <!-- 数据点 + X轴标签 -->
               <g v-for="(pt, i) in monthlyTrend" :key="'pt-'+i">
                 <circle :cx="pt.x" :cy="pt.y" r="3.5" fill="var(--accent-500)" />
-                <circle :cx="pt.x" :cy="pt.y" r="2" fill="white" class="dark:fill-slate-800" />
-                <text :x="pt.x" :y="195" text-anchor="middle" font-size="10" fill="#94a3b8">{{ pt.label }}</text>
+                <circle :cx="pt.x" :cy="pt.y" r="2" fill="var(--surface-base)" />
+                <text :x="pt.x" :y="195" text-anchor="middle" font-size="10" fill="var(--text-tertiary)">{{ pt.label }}</text>
               </g>
             </svg>
           </div>
-          <div v-else class="text-sm text-slate-400 text-center py-4">暂无数据</div>
+          <div v-else class="text-sm text-[var(--text-tertiary)] text-center py-4">暂无数据</div>
         </section>
 
         <!-- 4. 使用频率 TOP 10 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-4">🔥 使用频率 TOP 10</h3>
           <div class="space-y-2" v-if="topFrequent.length > 0">
             <div v-for="(item, idx) in topFrequent" :key="item.id" class="flex items-center gap-3">
-              <span class="w-5 text-xs text-slate-400 text-right font-mono">{{ idx + 1 }}</span>
+              <span class="w-5 text-xs text-[var(--text-tertiary)] text-right font-mono">{{ idx + 1 }}</span>
               <span class="flex-1 text-sm truncate" :title="item.title">{{ item.title }}</span>
-              <span class="text-xs text-slate-500 w-16 text-right">{{ item.openCount }} 次</span>
-              <div class="w-32 h-2 bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden">
+              <span class="text-xs text-[var(--text-tertiary)] w-16 text-right">{{ item.openCount }} 次</span>
+              <div class="w-32 h-2 bg-[var(--surface-hover)] rounded-full overflow-hidden">
                 <div class="h-full rounded-full" style="background: var(--accent-500)" :style="{ width: item.percent + '%' }"></div>
               </div>
             </div>
           </div>
-          <div v-else class="text-sm text-slate-400 text-center py-4">暂无使用记录</div>
+          <div v-else class="text-sm text-[var(--text-tertiary)] text-center py-4">暂无使用记录</div>
         </section>
 
         <!-- 5. 书签健康状态 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-4">🩺 书签健康状态</h3>
           <div v-if="totalBookmarks > 0" class="space-y-3">
             <div v-for="st in healthBars" :key="st.key" class="flex items-center gap-3">
-              <span class="w-20 text-sm text-right text-slate-600 dark:text-slate-300">{{ st.label }}</span>
-              <div class="flex-1 h-8 bg-slate-100 dark:bg-slate-700 rounded-lg overflow-hidden relative">
+              <span class="w-20 text-sm text-right text-[var(--text-secondary)]">{{ st.label }}</span>
+              <div class="flex-1 h-8 bg-[var(--surface-hover)] rounded-lg overflow-hidden relative">
                 <div class="h-full rounded-lg transition-all duration-500 flex items-center pl-3"
                      :style="{ width: st.percent + '%', background: st.color, minWidth: st.count > 0 ? '28px' : '0' }">
                   <span v-if="st.percent > 8" class="text-white text-xs font-medium">{{ st.count }}</span>
                 </div>
-                <span v-if="st.percent <= 8 && st.count > 0" class="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-500">{{ st.count }}</span>
+                <span v-if="st.percent <= 8 && st.count > 0" class="absolute left-3 top-1/2 -translate-y-1/2 text-xs text-[var(--text-tertiary)]">{{ st.count }}</span>
               </div>
-              <span class="w-16 text-xs text-slate-500 text-right">{{ st.percent }}%</span>
+              <span class="w-16 text-xs text-[var(--text-tertiary)] text-right">{{ st.percent }}%</span>
             </div>
           </div>
-          <div v-else class="text-sm text-slate-400 text-center py-4">暂无数据</div>
+          <div v-else class="text-sm text-[var(--text-tertiary)] text-center py-4">暂无数据</div>
         </section>
 
       </div>

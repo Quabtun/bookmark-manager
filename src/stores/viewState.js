@@ -25,8 +25,13 @@ export const useViewStateStore = defineStore('viewState', () => {
     rightPaneCollapsed: false,       // 整个 OrganizerPane 右窗被折叠成窄条
     lastActiveSide: 'right',
     sidebarExpandedIds: [],            // Sidebar.vue 自带的分类树展开状态
-    sidebarCollapsed: false            // 最左 Sidebar 折叠成窄条
+    sidebarCollapsed: false,           // 最左 Sidebar 折叠成窄条
+    // 每窗显示方式（7 种布局之一），替代原 localStorage 的 organizer-display-mode-*
+    paneLayout: { left: 'detail', right: 'detail' }
   }
+
+  /** 允许的分栏显示方式 */
+  const PANE_LAYOUTS = ['detail', 'iconS', 'iconM', 'iconL', 'tile', 'list', 'content']
 
   const organizer = ref({ ...defaults })
   const loaded = ref(false)
@@ -50,6 +55,12 @@ export const useViewStateStore = defineStore('viewState', () => {
     } else {
       organizer.value = { ...defaults }
     }
+    // 兼容新增的按窗显示方式（缺省值补 'detail'，非法值回落）
+    const incomingLayout = incoming && typeof incoming === 'object' ? incoming.paneLayout : null
+    organizer.value.paneLayout = {
+      left: PANE_LAYOUTS.includes(incomingLayout?.left) ? incomingLayout.left : defaults.paneLayout.left,
+      right: PANE_LAYOUTS.includes(incomingLayout?.right) ? incomingLayout.right : defaults.paneLayout.right
+    }
     loaded.value = true
   }
 
@@ -58,9 +69,25 @@ export const useViewStateStore = defineStore('viewState', () => {
     settingsStore.settings.organizer = { ...organizer.value }
   }
 
+  /** 左右窗宽度比例的合法区间（与 PRD 的 25%~75% 一致） */
+  const MIN_PANE_WIDTH = 0.25
+  const MAX_PANE_WIDTH = 0.75
+
   function setLeftPaneWidth(ratio) {
-    const v = Math.max(0.2, Math.min(0.7, Number(ratio) || defaults.leftPaneWidth))
+    const v = Math.max(MIN_PANE_WIDTH, Math.min(MAX_PANE_WIDTH, Number(ratio) || defaults.leftPaneWidth))
     organizer.value.leftPaneWidth = v
+    syncToSettings()
+  }
+
+  /**
+   * 设置某一窗的显示方式（7 种布局之一），走 syncToSettings() 落盘。
+   * @param {'left'|'right'} side
+   * @param {string} mode 必须属于 PANE_LAYOUTS
+   */
+  function setPaneLayout(side, mode) {
+    if (side !== 'left' && side !== 'right') return
+    const next = PANE_LAYOUTS.includes(mode) ? mode : defaults.paneLayout[side]
+    organizer.value.paneLayout = { ...organizer.value.paneLayout, [side]: next }
     syncToSettings()
   }
 
@@ -136,6 +163,7 @@ export const useViewStateStore = defineStore('viewState', () => {
     loaded,
     load,
     setLeftPaneWidth,
+    setPaneLayout,
     selectLeft,
     selectRight,
     toggleLeftExpanded,
@@ -149,6 +177,7 @@ export const useViewStateStore = defineStore('viewState', () => {
     toggleRightPaneCollapsed,
     toggleSidebarCollapsed,
     envManagerOpen,
+    paneLayout: computed(() => organizer.value.paneLayout || defaults.paneLayout),
     sidebarExpandedIds: computed(() => organizer.value.sidebarExpandedIds || [])
   }
 })

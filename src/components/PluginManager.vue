@@ -1,6 +1,6 @@
 <template>
   <div class="fixed inset-0 z-[200] flex items-center justify-center" @click.self="$emit('update:modelValue', false)">
-    <div class="bg-white dark:bg-slate-800 rounded-2xl shadow-2xl w-[520px] max-h-[70vh] flex flex-col animate-pop">
+    <div class="bg-white dark:bg-slate-800 rounded-lg shadow-2xl w-[520px] max-h-[70vh] flex flex-col animate-pop">
       <div class="px-5 py-3.5 flex items-center gap-3 border-b border-slate-200/50 dark:border-slate-700/50">
         <button @click="$emit('update:modelValue', false)" class="btn-ghost text-sm">← 返回</button>
         <h3 class="text-lg font-semibold">🧩 插件管理</h3>
@@ -22,6 +22,10 @@
                 </div>
                 <p v-if="p.blocked" class="text-xs text-amber-600 dark:text-amber-400 mt-1">{{ p.blockedReason }}</p>
                 <div class="flex gap-2 mt-2">
+                  <button v-if="!p.blocked && !p.enabled" @click="loadOne(p.id)"
+                          class="text-xs px-2 py-0.5 rounded bg-green-500/10 text-green-600 dark:text-green-400 hover:bg-green-500/20 transition">
+                    加载
+                  </button>
                   <button v-if="!p.blocked && p.hasSettings" @click="openSettings(p.id)"
                           class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 transition">
                     ⚙️ 设置
@@ -70,6 +74,7 @@
 
         <!-- 底部操作 -->
         <div class="mt-4 flex gap-2 justify-center">
+          <button @click="scanNew" class="btn-ghost text-sm">🔍 扫描新插件</button>
           <button @click="reloadPlugins" class="btn-ghost text-sm">🔄 重新加载全部</button>
           <button @click="openPluginsDir" class="btn-ghost text-sm">📁 打开插件目录</button>
         </div>
@@ -102,6 +107,22 @@ async function unloadPlugin(id) {
   await window.api.invoke('plugin:unload', id)
   await loadPlugins()
   window.$toast('插件已卸载', 'info')
+}
+
+// 加载单个插件（plugin:load，此前后端有实现但没有入口）
+async function loadOne(id) {
+  const r = await window.api.invoke('plugin:load', id)
+  await loadPlugins()
+  if (r && r.error) window.$toast(r.error, 'error')
+  else window.$toast('插件已加载', 'success')
+}
+
+// 只扫描插件目录，不卸载已加载的插件（plugin:scan）
+async function scanNew() {
+  const found = await window.api.invoke('plugin:scan')
+  const n = Array.isArray(found) ? found.length : 0
+  await loadPlugins()
+  window.$toast(n ? `扫描到 ${n} 个插件` : '未发现新插件', n ? 'success' : 'info')
 }
 
 async function openSettings(id) {

@@ -113,36 +113,47 @@ const THEMES_FOLLOW_SYSTEM = THEME_PRESETS
   .filter(k => !['light', 'dark', 'system', 'custom'].includes(k))
 
 export const useSettingsStore = defineStore('settings', () => {
-  const settings = ref({
-    theme: 'system',
-    defaultBrowser: { preset: 'system', path: '' },
-    previewCacheLimitMB: 200,
-    geoip: { cityMmdbPath: '', asnMmdbPath: '', allowOnlineFallback: true },
-    autoValidate: { onStartup: false, intervalDays: 7 },
-    proxy: { enabled: false, host: '', port: '', type: 'http', username: '', password: '' },
-    backup: { enabled: false, intervalMinutes: 60 },
-    customAccentColor: '',
-    autoCheckUpdate: true,
-    silentDownload: false,
-    dataDir: '',
-    workspaces: [],
-    currentWorkspace: '',
-    lockEnabled: false,
-    lockPassword: '',
-    smartFolders: [],
-    organizer: {
-      leftPaneWidth: 0.42,
-      leftSelectedKey: 'unclassified',
-      leftExpandedIds: [],
-      rightSelectedKey: '',
-      rightExpandedIds: [],
-      lastActiveSide: 'right'
+  /**
+   * 默认设置。抽成工厂是为了 `load()` 能与磁盘上的旧配置做合并——
+   * 旧版本写出的 settings 文件可能缺少后加的字段（如 defaultBrowser），
+   * 直接整体替换会让模板出现 "Cannot read properties of undefined"。
+   */
+  function defaultSettings() {
+    return {
+      theme: 'system',
+      defaultBrowser: { preset: 'system', path: '' },
+      previewCacheLimitMB: 200,
+      geoip: { cityMmdbPath: '', asnMmdbPath: '', allowOnlineFallback: true },
+      autoValidate: { onStartup: false, intervalDays: 7 },
+      proxy: { enabled: false, host: '', port: '', type: 'http', username: '', password: '' },
+      backup: { enabled: false, intervalMinutes: 60 },
+      customAccentColor: '',
+      autoCheckUpdate: true,
+      silentDownload: false,
+      dataDir: '',
+      workspaces: [],
+      currentWorkspace: '',
+      lockEnabled: false,
+      lockPassword: '',
+      smartFolders: [],
+      organizer: {
+        leftPaneWidth: 0.42,
+        leftSelectedKey: 'unclassified',
+        leftExpandedIds: [],
+        rightSelectedKey: '',
+        rightExpandedIds: [],
+        lastActiveSide: 'right'
+      }
     }
-  })
+  }
+
+  const settings = ref(defaultSettings())
   const loaded = ref(false)
 
   async function load() {
-    settings.value = await window.api.invoke('settings:get')
+    const incoming = await window.api.invoke('settings:get')
+    // 浅合并顶层字段：缺失的键回落到默认值，新增的键保留
+    settings.value = { ...defaultSettings(), ...(incoming || {}) }
     loaded.value = true
     applyTheme()
     return settings.value

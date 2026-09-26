@@ -2,6 +2,16 @@ import { defineStore } from 'pinia'
 import { ref, reactive, computed, watch } from 'vue'
 import { useSettingsStore } from './settings.js'
 import { useCategoriesStore } from './categories.js'
+import { useViewStateStore } from './viewState.js'
+import {
+  DEFAULT_SORT_ORDER,
+  SORT_FIELDS,
+  STATUS_ORDER,
+  computePane,
+  defaultPaneState,
+  pageInfo,
+  pageSlice
+} from '../utils/paneFilter.js'
 
 export const useBookmarksStore = defineStore('bookmarks', () => {
   const bookmarks = ref([])
@@ -68,31 +78,65 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
   const readFilter = ref('')         // 阅读状态筛选：'' / 'unread' / 'reading' / 'done'
   const focusMode = ref(false)      // 专注模式
 
-  // 左右窗独立筛选状态（不持久化，每次会话从默认开始）
-  const leftPane = reactive({
-    statusFilter: 'all',
-    readFilter: '',
-    sortBy: 'addedAt',
-    sortOrder: 'desc'
-  })
-  const rightPane = reactive({
-    statusFilter: 'all',
-    readFilter: '',
-    sortBy: 'addedAt',
-    sortOrder: 'desc'
-  })
+  // 左右窗独立筛选状态（会话级，不持久化，每次启动从默认值开始）
+  const leftPane = reactive({ ...defaultPaneState() })
+  const rightPane = reactive({ ...defaultPaneState() })
 
+  const viewStateStore = useViewStateStore()
+
+  /**
+   * 取某一窗的 PaneState（reactive，可直接 v-model 写入）。
+   * @param {'left'|'right'} side
+   * @returns {ReturnType<typeof defaultPaneState>}
+   */
   function getPane(side) {
     return side === 'left' ? leftPane : rightPane
   }
-  function setPaneSort(side, field) {
+
+  /**
+   * 设置某一窗排序。
+   *
+   * 白名单校验是必须的：旧版把 `<select>` 的复合值（`title-desc` / `manual`）
+   * 直接写进 `pane.sortBy`，导致所有排序都落进 addedAt 兜底分支。
+   *
+   * @param {'left'|'right'} side
+   * @param {string} field 必须属于 SORT_FIELDS，非法值回落 'addedAt'
+   * @param {'asc'|'desc'} [order] 显式指定方向时不翻转（幂等）；省略时同字段翻转 / 换字段取默认方向
+   */
+  function setPaneSort(side, field, order) {
     const pane = getPane(side)
-    if (pane.sortBy === field) {
-      pane.sortOrder = pane.sortOrder === 'asc' ? 'desc' : 'asc'
-    } else {
-      pane.sortBy = field
-      pane.sortOrder = field === 'title' ? 'asc' : 'desc'
+    const nextField = SORT_FIELDS.includes(field) ? field : 'addedAt'
+    if (order === 'asc' || order === 'desc') {
+      pane.sortBy = nextField
+      pane.sortOrder = order
+      return
     }
+    if (pane.sortBy === nextField) {
+      pane.sortOrder = pane.sortOrder === 'asc' ? 'desc' : 'asc'
+      return
+    }
+    pane.sortBy = nextField
+    pane.sortOrder = DEFAULT_SORT_ORDER[nextField] || 'desc'
+  }
+
+  /**
+   * 设置某一窗页码。
+   * @param {'left'|'right'} side
+   * @param {number} page
+   */
+  function setPanePage(side, page) {
+    const pane = getPane(side)
+    const next = Number(page) || 1
+    pane.page = next < 1 ? 1 : next
+  }
+
+  /**
+   * 重置某一窗的全部筛选 / 排序 / 页码（P2-02 预留，尚未接线到 UI）。
+   * @param {'left'|'right'} side
+   */
+  function resetPaneFilters(side) {
+    const pane = getPane(side)
+    Object.assign(pane, defaultPaneState())
   }
 
   // 回收站
@@ -110,8 +154,7 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
   // 撤销栈
   const undoStack = ref([])
 
-  // 状态排序权重
-  const STATUS_ORDER = { dead: 0, warn: 1, redirect: 2, unknown: 3, ok: 4 }
+  // 状态排序权重统一由 utils/paneFilter.js 的 STATUS_ORDER 提供（UI 与 store 共用一份）
 
   // 监听 bookmarks 变化更新回收站数量和归档数量
   watch(bookmarks, (list) => {
@@ -162,6 +205,109 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     return list.slice(start, start + pageSize.value)
   })
 
+  /* =====================================================================
+   *  按窗过滤 / 排序 / 分组 / 分页
+   *  —— 方案 C：两个独立 computed + 分发 getter。
+   *     左窗输入不会让右窗重算（各自独立追踪依赖），
+   *     对外仍统一暴露 filteredFor(side) 单一入口。
+   * ===================================================================== */
+
+  /** 某一窗当前选中的分类 key（含 `smart:` 前缀的智能文件夹 key） */
+  function selectedKeyFor(side) {
+    if (side === 'left') return viewStateStore.organizer.leftSelectedKey
+    return viewStateStore.organizer.rightSelectedKey
+  }
+
+  const SMART_PREFIX = 'smart:'
+
+  /**
+   * 按分类范围过滤后的基础集合（不含窗内筛选/排序）。
+   * @param {'left'|'right'} side
+   * @returns {Array<any>}
+   */
+  function baseListFor(side) {
+    const all = bookmarks.value.filter((b) => !b.recycled && !b.archived)
+    const key = selectedKeyFor(side) || ''
+    if (key.startsWith(SMART_PREFIX)) {
+      return smartFolderResults(key.slice(SMART_PREFIX.length))
+    }
+    if (side === 'left') {
+      if (!key || key === 'unclassified') return all.filter((b) => !b.categoryId)
+      if (key === 'all') return all
+      const ids = categoriesStore.descendantIds(key)
+      return all.filter((b) => ids.has(b.categoryId))
+    }
+    if (!key) return []
+    const ids = categoriesStore.descendantIds(key)
+    return all.filter((b) => ids.has(b.categoryId))
+  }
+
+  const filteredLeft = computed(() => computePane({ baseList: baseListFor('left'), pane: leftPane }))
+  const filteredRight = computed(() => computePane({ baseList: baseListFor('right'), pane: rightPane }))
+
+  /**
+   * 某一窗筛选 + 排序后的扁平数组（永远返回数组）。
+   * @param {'left'|'right'} side
+   * @returns {Array<any>}
+   */
+  function filteredFor(side) {
+    return side === 'left' ? filteredLeft.value : filteredRight.value
+  }
+
+  /**
+   * 某一窗当前页切片。
+   * @param {'left'|'right'} side
+   * @returns {Array<any>}
+   */
+  function pagedFor(side) {
+    const pane = getPane(side)
+    return pageSlice(filteredFor(side), pane.page, pageSize.value)
+  }
+
+  /**
+   * 某一窗分页元信息（page 已钳到合法区间）。
+   * @param {'left'|'right'} side
+   * @returns {{page:number,totalPages:number,total:number,pageSize:number}}
+   */
+  function pageInfoFor(side) {
+    const pane = getPane(side)
+    return pageInfo(filteredFor(side), pane.page, pageSize.value)
+  }
+
+  /**
+   * 分组视图：右窗恒为单组；左窗选中具体分类时按直接归属 / 子分类 / 子分类聚合分组。
+   * @param {'left'|'right'} side
+   * @returns {Array<{key:string,label:string,items:Array<any>}>}
+   */
+  function groupsFor(side) {
+    const list = filteredFor(side)
+    if (side === 'right') return [{ key: 'root', label: '', items: list }]
+    const key = selectedKeyFor(side) || ''
+    if (!key || key === 'all' || key === 'unclassified' || key.startsWith(SMART_PREFIX)) {
+      return [{ key: 'root', label: '', items: list }]
+    }
+    const ids = categoriesStore.descendantIds(key)
+    const subs = categoriesStore.categories.filter((c) => c.parentId === key && ids.has(c.id))
+    const direct = list.filter((b) => b.categoryId === key)
+    const accounted = new Set(direct.map((b) => b.id))
+    const groups = []
+    if (direct.length > 0) groups.push({ key, label: '📁 直接归属', items: direct })
+    for (const sub of subs) {
+      const items = list.filter((b) => b.categoryId === sub.id)
+      if (items.length === 0) continue
+      groups.push({ key: sub.id, label: `${sub.icon || '📁'} ${sub.name}`, items })
+      for (const b of items) accounted.add(b.id)
+    }
+    const others = list.filter((b) => !accounted.has(b.id))
+    if (others.length > 0) groups.push({ key: 'descendants', label: '🌿 子分类聚合', items: others })
+    if (groups.length === 0) groups.push({ key: 'root', label: '', items: [] })
+    return groups
+  }
+
+  // 筛选条件变化时回到第一页（与原全局行为一致）
+  watch(filteredLeft, () => { leftPane.page = 1 })
+  watch(filteredRight, () => { rightPane.page = 1 })
+
   // ---- 归档操作 ----
   async function archive(id) {
     const i = bookmarks.value.findIndex(b => b.id === id)
@@ -194,6 +340,18 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
   }
   function clearSelection() {
     selected.value = new Set()
+  }
+
+  /**
+   * 按窗切换某一条书签的选中状态（selected 的薄封装，避免 UI 直接读写全局 ref）。
+   * @param {'left'|'right'} side
+   * @param {string} id
+   */
+  function paneToggle(side, id) {
+    if (side !== 'left' && side !== 'right') return
+    setActiveSide(side)
+    if (paneHas(side, id)) paneDelete(side, id)
+    else paneAdd(side, id)
   }
   function isSelected(id) {
     return selected.value.has(id)
@@ -347,7 +505,14 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
   }
 
   async function persistAll() {
-    await window.api.invoke('bm:save', JSON.parse(JSON.stringify(bookmarks.value)))
+    // 必须检查返回值：bm:save 业务失败是 `return { error }` 而不是抛异常，
+    // 吞掉返回值会让「整批没写盘」看起来像成功（批量校验的结果因此一直存不进去）。
+    const r = await window.api.invoke('bm:save', JSON.parse(JSON.stringify(bookmarks.value)))
+    if (r && r.error) {
+      console.error('[persistAll] 保存失败:', r.error)
+      throw new Error(r.error)
+    }
+    return true
   }
 
   // ---- 撤销操作 ----
@@ -472,19 +637,34 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
 
   async function removeBatch(ids) {
     const snapshots = []
+    const idSet = new Set(ids)
     for (const id of ids) {
       const i = bookmarks.value.findIndex(b => b.id === id)
-      if (i !== -1) {
-        snapshots.push({ id, snapshot: JSON.parse(JSON.stringify(bookmarks.value[i])), idx: i })
-        const updated = await window.api.invoke('bm:update', id, { recycled: true, recycledAt: new Date().toISOString() })
-        if (updated) {
-          bookmarks.value[i] = { ...bookmarks.value[i], recycled: true, recycledAt: new Date().toISOString() }
-        }
+      if (i !== -1) snapshots.push({ id, snapshot: JSON.parse(JSON.stringify(bookmarks.value[i])), idx: i })
+    }
+    if (snapshots.length === 0) return
+
+    // 优先走批量软删（一次 IPC、一次落盘）；旧后端没有该通道时回退逐条更新
+    const now = new Date().toISOString()
+    let ok = false
+    try {
+      const r = await window.api.invoke('bm:recycleBatch', ids)
+      ok = !!(r && !r.error)
+    } catch { ok = false }
+
+    if (!ok) {
+      for (const id of ids) {
+        const updated = await window.api.invoke('bm:update', id, { recycled: true, recycledAt: now })
+        if (!updated) continue
+        const i = bookmarks.value.findIndex(b => b.id === id)
+        if (i !== -1) bookmarks.value[i] = { ...bookmarks.value[i], recycled: true, recycledAt: now }
+      }
+    } else {
+      for (const b of bookmarks.value) {
+        if (idSet.has(b.id)) { b.recycled = true; b.recycledAt = now }
       }
     }
-    if (snapshots.length > 0) {
-      pushUndo({ type: 'batchDelete', bookmarkIds: snapshots.map(s => s.id), data: snapshots.map(s => s.snapshot) })
-    }
+    pushUndo({ type: 'batchDelete', bookmarkIds: snapshots.map(s => s.id), data: snapshots.map(s => s.snapshot) })
   }
 
   function getById(id) {
@@ -629,6 +809,18 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
       const toTs = new Date(folder.dateTo).getTime() + 86400000 - 1
       list = list.filter(b => (b.addedAt || 0) <= toTs)
     }
+    // 保存时的阅读状态与所在分类范围（UI 新建的智能文件夹才写这两个字段，老数据缺省跳过）
+    if (folder.readFilter) {
+      list = list.filter(b => (b.readStatus || 'unread') === folder.readFilter)
+    }
+    if (folder.categoryKey && folder.categoryKey !== 'all') {
+      if (folder.categoryKey === 'unclassified') {
+        list = list.filter(b => !b.categoryId)
+      } else {
+        const ids = categoriesStore.descendantIds(folder.categoryKey)
+        list = list.filter(b => ids.has(b.categoryId))
+      }
+    }
     return list
   }
 
@@ -646,10 +838,14 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     moveToCategory, moveBatchToCategory, addTagBatch, applyAutoClassify, restoreSnapshot,
     toggleSelect, selectAll, clearSelection, isSelected,
     // 按窗隔离的多选状态
-    activeSide, setActiveSide, selectedByPane, paneSize, paneHas, paneAdd, paneDelete, paneClear, paneSelectAll, paneSet,
+    activeSide, setActiveSide, selectedByPane, paneSize, paneHas, paneAdd, paneDelete, paneClear, paneSelectAll, paneSet, paneToggle,
     setSort, recordOpen, reorder, togglePin, setReadStatus, smartFolderResults,
     focusMode,
-    // 左右窗独立筛选
-    leftPane, rightPane, getPane, setPaneSort
+    // 左右窗独立筛选 / 排序 / 分页
+    leftPane, rightPane, getPane, setPaneSort, setPanePage, resetPaneFilters,
+    filteredFor, groupsFor, pagedFor, pageInfoFor, filteredLeft, filteredRight,
+    selectedKeyFor, baseListFor,
+    // 枚举（UI 与 store 共用同一份，避免两边各写一套）
+    SORT_FIELDS, STATUS_ORDER, DEFAULT_SORT_ORDER
   }
 })

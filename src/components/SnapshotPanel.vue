@@ -6,7 +6,7 @@
         class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm"
         @click.self="close"
       >
-        <div class="w-full max-w-lg glass rounded-2xl shadow-glass p-5 animate-pop">
+        <div class="w-full max-w-lg glass rounded-lg shadow-glass p-5 animate-pop">
           <div class="flex items-center justify-between mb-4">
             <div>
               <h3 class="text-lg font-semibold">分类快照</h3>

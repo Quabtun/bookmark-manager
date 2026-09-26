@@ -2,67 +2,123 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ==========================================================================
+   Windows 11 / Fluent 2 设计令牌
+   层级：Mica 底 → Layer 内容层 → Card 卡片层 → Flyout/Dialog 浮层
+   参考 WinUI 3 官方色板（TextFill / CardStroke / ControlFill / Elevation）
+   ========================================================================== */
 :root {
   color-scheme: light dark;
-  --accent-500: #0067c0;
-  --accent-400: #3388d8;
-  --accent-600: #005da6;
-  --accent-50: #e8f3ff;
-  --surface-canvas: #f3f3f3;
-  --surface-base: rgba(255, 255, 255, 0.78);
-  --surface-subtle: rgba(255, 255, 255, 0.58);
-  --surface-hover: rgba(255, 255, 255, 0.94);
-  --surface-selected: #dbeeff;
+
+  /* 强调色阶 —— Win11 系统强调色 #0078D4 */
+  --accent-500: #0078d4;
+  --accent-400: #2b88d8;
+  --accent-600: #106ebe;
+  --accent-50: rgba(0, 120, 212, 0.08);
+
+  /* 层级填充 */
+  --surface-canvas: #f3f3f3;              /* Mica 桌面基调 */
+  --surface-base: #ffffff;                /* Layer：内容面板 */
+  --surface-subtle: #f9f9f9;              /* 次级面板 */
+  --surface-hover: rgba(0, 0, 0, 0.0373); /* SubtleFillColor: 悬停 */
+  --surface-selected: rgba(0, 120, 212, 0.06);
+
+  /* 文本 */
   --text-primary: #1b1b1b;
-  --text-secondary: #5d5d5d;
-  --text-tertiary: #757575;
-  --stroke-subtle: rgba(0, 0, 0, 0.075);
-  --stroke-strong: rgba(0, 0, 0, 0.14);
-  --shadow-flyout: 0 12px 28px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.08);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.07), 0 4px 12px rgba(0, 0, 0, 0.05);
-  --mica: linear-gradient(135deg, rgba(246, 250, 255, 0.92), rgba(239, 245, 252, 0.74));
+  --text-secondary: rgba(0, 0, 0, 0.61);
+  --text-tertiary: rgba(0, 0, 0, 0.45);
+  --text-disabled: rgba(0, 0, 0, 0.36);
+
+  /* 描边 —— Win11 卡片用实色细描边，而非透明黑 */
+  --stroke-subtle: #ebebeb;
+  --stroke-strong: rgba(0, 0, 0, 0.12);
+  --divider: #e5e5e5;
+
+  /* 控件（Fluent 2 标准按钮 / 输入框） */
+  --control-fill: rgba(255, 255, 255, 0.7);
+  --control-fill-hover: rgba(249, 249, 249, 0.5);
+  --control-fill-pressed: rgba(249, 249, 249, 0.3);
+  --control-stroke-bottom: rgba(0, 0, 0, 0.16);
+
+  /* 海拔（Fluent 阴影：flyout 浅、dialog 深、card 无阴影仅描边） */
+  --shadow-flyout: 0 8px 16px rgba(0, 0, 0, 0.14), 0 0 2px rgba(0, 0, 0, 0.12);
+  --shadow-dialog: 0 32px 64px rgba(0, 0, 0, 0.19), 0 2px 21px rgba(0, 0, 0, 0.15);
+  --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.04);
+
+  /* 材质 */
+  --mica: linear-gradient(180deg, #f6f7f8 0%, #f1f3f5 100%);
+  --acrylic: rgba(249, 249, 249, 0.88);
+  --acrylic-blur: blur(48px) saturate(130%);
+
   --bg-gradient: var(--mica);
-  --glass-bg: var(--surface-base);
+  --glass-bg: var(--acrylic);
   --glass-border: var(--stroke-subtle);
+
+  /* 尺寸：Fluent 2 圆角 —— 控件 4 / 面板 8 / 浮层 12 */
   --control-height: 32px;
-  --radius-control: 5px;
+  --radius-control: 4px;
   --radius-surface: 8px;
+  --radius-flyout: 12px;
+
+  /* 导航栏活动指示条（Win11 左侧 3px 圆头强调条） */
+  --nav-indicator: var(--accent-500);
 }
 
 html.dark {
   --accent-500: #60cdff;
-  --accent-400: #8bd8ff;
-  --accent-600: #84d8ff;
-  --accent-50: rgba(96, 205, 255, 0.14);
+  --accent-400: #7fd0ff;
+  --accent-600: #47b1e8;
+  --accent-50: rgba(96, 205, 255, 0.10);
+
   --surface-canvas: #202020;
-  --surface-base: rgba(44, 44, 44, 0.76);
-  --surface-subtle: rgba(54, 54, 54, 0.62);
-  --surface-hover: rgba(69, 69, 69, 0.88);
-  --surface-selected: rgba(96, 205, 255, 0.20);
-  --text-primary: #f5f5f5;
-  --text-secondary: #c8c8c8;
-  --text-tertiary: #9d9d9d;
-  --stroke-subtle: rgba(255, 255, 255, 0.085);
-  --stroke-strong: rgba(255, 255, 255, 0.17);
-  --shadow-flyout: 0 12px 30px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.24);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.18);
-  --mica: linear-gradient(135deg, rgba(34, 34, 34, 0.92), rgba(28, 32, 37, 0.82));
+  --surface-base: #2b2b2b;
+  --surface-subtle: #272727;
+  --surface-hover: rgba(255, 255, 255, 0.0605);
+  --surface-selected: rgba(96, 205, 255, 0.08);
+
+  --text-primary: #ffffff;
+  --text-secondary: rgba(255, 255, 255, 0.79);
+  --text-tertiary: rgba(255, 255, 255, 0.55);
+  --text-disabled: rgba(255, 255, 255, 0.37);
+
+  --stroke-subtle: rgba(255, 255, 255, 0.0837);
+  --stroke-strong: rgba(255, 255, 255, 0.14);
+  --divider: rgba(255, 255, 255, 0.08);
+
+  --control-fill: rgba(255, 255, 255, 0.061);
+  --control-fill-hover: rgba(255, 255, 255, 0.0837);
+  --control-fill-pressed: rgba(255, 255, 255, 0.03);
+  --control-stroke-bottom: rgba(255, 255, 255, 0.18);
+
+  --shadow-flyout: 0 8px 16px rgba(0, 0, 0, 0.26), 0 0 2px rgba(0, 0, 0, 0.22);
+  --shadow-dialog: 0 32px 64px rgba(0, 0, 0, 0.37), 0 2px 21px rgba(0, 0, 0, 0.28);
+  --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.24);
+
+  --mica: linear-gradient(180deg, #1f2124 0%, #1b1d20 100%);
+  --acrylic: rgba(44, 44, 44, 0.88);
 }
 
-html.theme-soft { --accent-500: #c05a00; --accent-400: #d97706; --accent-600: #a84b00; --accent-50: #fff4e5; }
-html.theme-midnight { --accent-500: #2563eb; --accent-400: #4f8df7; --accent-600: #1d4ed8; --accent-50: #eff6ff; }
-html.theme-forest { --accent-500: #07845f; --accent-400: #13a879; --accent-600: #056b4d; --accent-50: #e7f8f1; }
-html.theme-lavender { --accent-500: #7051b8; --accent-400: #8b6ad1; --accent-600: #5c3e9e; --accent-50: #f1edfb; }
-html.theme-eyecare { --accent-500: #4e8151; --accent-400: #6b9d6e; --accent-600: #3d6a40; --accent-50: #edf6e9; }
-html.theme-ocean { --accent-500: #087f98; --accent-400: #159eb9; --accent-600: #06677c; --accent-50: #e5f7fa; }
-html.theme-sunset { --accent-500: #c65314; --accent-400: #df7131; --accent-600: #a53f0d; --accent-50: #fff0e7; }
-html.theme-sakura { --accent-500: #c43c7d; --accent-400: #d55b94; --accent-600: #a52d67; --accent-50: #fbeaf2; }
-html.theme-ink { --accent-500: #a47700; --accent-400: #c19514; --accent-600: #825d00; --accent-50: #fff8d9; }
-html.theme-aurora { --accent-500: #078f82; --accent-400: #12aa9a; --accent-600: #067367; --accent-50: #e5f7f4; }
+/* ---- 主题预设：只改强调色，Mica / 层级保持 Win11 中性色 ---- */
+html.theme-soft { --accent-500: #c05a00; --accent-400: #d97706; --accent-600: #a84b00; }
+html.theme-midnight { --accent-500: #2563eb; --accent-400: #4f8df7; --accent-600: #1d4ed8; }
+html.theme-forest { --accent-500: #07845f; --accent-400: #13a879; --accent-600: #056b4d; }
+html.theme-lavender { --accent-500: #7051b8; --accent-400: #8b6ad1; --accent-600: #5c3e9e; }
+html.theme-eyecare { --accent-500: #4e8151; --accent-400: #6b9d6e; --accent-600: #3d6a40; }
+html.theme-ocean { --accent-500: #087f98; --accent-400: #159eb9; --accent-600: #06677c; }
+html.theme-sunset { --accent-500: #c65314; --accent-400: #df7131; --accent-600: #a53f0d; }
+html.theme-sakura { --accent-500: #c43c7d; --accent-400: #d55b94; --accent-600: #a52d67; }
+html.theme-ink { --accent-500: #a47700; --accent-400: #c19514; --accent-600: #825d00; }
+html.theme-aurora { --accent-500: #078f82; --accent-400: #12aa9a; --accent-600: #067367; }
+
+/* 修复：主题预设写在 html.dark 之后，会把 --accent-50 覆盖回浅色，
+   导致暗色模式下左侧工具栏/选中态发白。这里必须放在主题规则之后，
+   让暗色始终用「主题强调色的半透明版」而不是硬编码浅色。 */
+html.dark { --accent-50: color-mix(in srgb, var(--accent-500) 14%, transparent); }
 
 html, body, #app { height: 100%; margin: 0; padding: 0; }
 body {
   font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 14px;
   color: var(--text-primary);
   background: var(--surface-canvas);
   -webkit-font-smoothing: antialiased;
@@ -71,66 +127,113 @@ body {
 * { box-sizing: border-box; }
 button, input, select, textarea { font: inherit; }
 button { -webkit-tap-highlight-color: transparent; }
+
+/* Fluent 焦点环：外圈强调色 + 1px 偏移 */
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
-  outline: 2px solid var(--accent-400);
-  outline-offset: 2px;
+  outline: 2px solid var(--accent-500);
+  outline-offset: 1px;
+  border-radius: var(--radius-control);
 }
 
-::-webkit-scrollbar { width: 10px; height: 10px; }
+::selection { background: color-mix(in srgb, var(--accent-500) 30%, transparent); }
+
+/* Win11 悬浮式细滚动条：4px 圆头拇指，悬停展开 */
+::-webkit-scrollbar { width: 12px; height: 12px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.45); border: 3px solid transparent; border-radius: 6px; background-clip: padding-box; }
-::-webkit-scrollbar-thumb:hover { background-color: rgba(104, 104, 104, 0.72); }
+::-webkit-scrollbar-thumb {
+  background: rgba(135, 135, 135, 0.55);
+  border: 4px solid transparent;
+  border-radius: 8px;
+  background-clip: padding-box;
+  min-height: 32px;
+}
+::-webkit-scrollbar-thumb:hover { background-color: rgba(104, 104, 104, 0.85); }
+html.dark ::-webkit-scrollbar-thumb { background-color: rgba(255, 255, 255, 0.28); }
+html.dark ::-webkit-scrollbar-thumb:hover { background-color: rgba(255, 255, 255, 0.45); }
 
 @layer components {
+  /* ---- 材质 ---- */
   .bg-theme { background: var(--mica); }
+  /* Acrylic：浮层 / 弹窗材质（半透明 + 大半径模糊） */
   .glass {
-    background: var(--surface-base);
+    background: var(--acrylic);
     border: 1px solid var(--glass-border);
-    backdrop-filter: blur(28px) saturate(145%);
-    -webkit-backdrop-filter: blur(28px) saturate(145%);
+    backdrop-filter: var(--acrylic-blur);
+    -webkit-backdrop-filter: var(--acrylic-blur);
   }
+  /* 内容面板：Win11 卡片 = 实色填充 + 1px CardStroke，无阴影 */
   .win-surface { background: var(--surface-base); border: 1px solid var(--stroke-subtle); border-radius: var(--radius-surface); }
   .win-section { background: var(--surface-subtle); border: 1px solid var(--stroke-subtle); border-radius: var(--radius-surface); }
+
+  /* ---- 按钮（Fluent 2 标准 32px 控件）---- */
   .btn {
-    @apply inline-flex items-center justify-center gap-1.5 px-3 text-sm font-medium cursor-pointer transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex items-center justify-center gap-1.5 px-3 text-[13px] font-normal cursor-pointer transition-[background-color,border-color,color] duration-100 disabled:cursor-not-allowed disabled:opacity-40;
     min-height: var(--control-height);
-    border: 1px solid transparent;
+    color: var(--text-primary);
+    background: var(--control-fill);
+    border: 1px solid var(--stroke-strong);
+    border-bottom-color: var(--control-stroke-bottom);
     border-radius: var(--radius-control);
   }
+  .btn:hover { background: var(--control-fill-hover); }
+  .btn:active { background: var(--control-fill-pressed); color: var(--text-secondary); }
+
   .btn-primary, .btn-accent {
-    @apply btn text-white;
+    @apply btn;
+    color: #ffffff;
     background: var(--accent-500);
-    box-shadow: inset 0 1px rgba(255,255,255,.2);
+    border-color: rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 -1px rgba(0, 0, 0, 0.12);
   }
-  .btn-primary:hover, .btn-accent:hover { background: var(--accent-600); }
+  html.dark .btn-primary, html.dark .btn-accent { color: #000000; }
+  .btn-primary:hover, .btn-accent:hover { background: color-mix(in srgb, var(--accent-500) 90%, #ffffff); }
+  .btn-primary:active, .btn-accent:active { background: color-mix(in srgb, var(--accent-500) 80%, #000000); }
+
+  /* 幽灵按钮：无填充，悬停 SubtleFill */
   .btn-ghost {
     @apply btn;
     color: var(--text-primary);
     background: transparent;
+    border-color: transparent;
+    box-shadow: none;
   }
-  .btn-ghost:hover { background: var(--surface-hover); }
-  .btn-danger { @apply btn text-red-600 dark:text-red-300; }
-  .btn-danger:hover { background: rgba(196, 43, 28, 0.12); }
+  .btn-ghost:hover { background: var(--surface-hover); border-color: transparent; }
+  .btn-ghost:active { background: var(--control-fill-pressed); }
+
+  .btn-danger { @apply btn; color: var(--status-dead); border-color: var(--status-dead-bg); }
+  .btn-danger:hover { background: var(--status-dead-bg); }
+
+  /* ---- 输入框（Fluent TextBox：悬停加描边，聚焦底部 2px 强调线）---- */
   .input {
-    @apply w-full px-2.5 text-sm outline-none transition-colors;
+    @apply w-full px-2.5 text-[13px] outline-none transition-[background-color,border-color];
     min-height: var(--control-height);
     color: var(--text-primary);
-    background: color-mix(in srgb, var(--surface-base) 86%, var(--surface-canvas));
+    background: var(--control-fill);
     border: 1px solid var(--stroke-strong);
+    border-bottom-color: var(--control-stroke-bottom);
     border-radius: var(--radius-control);
   }
-  .input:hover { border-color: color-mix(in srgb, var(--accent-400) 38%, var(--stroke-strong)); }
-  .input:focus { border-color: var(--accent-400); box-shadow: inset 0 -1px var(--accent-400); }
-  .chip { @apply inline-flex items-center px-2 py-0.5 text-xs font-medium; border-radius: 999px; background: var(--surface-hover); color: var(--text-secondary); border: 1px solid var(--stroke-subtle); }
-  .chip-accent { @apply chip; background: var(--accent-50); color: var(--accent-600); }
-  .menu-item { @apply w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-sm transition-colors; min-height: 32px; border-radius: 4px; color: var(--text-primary); }
-  .menu-item:hover, .menu-item[data-active="true"] { background: var(--surface-selected); }
-  .menu-item-danger { color: #c42b1c; }
-  .menu-item-danger:hover { background: rgba(196, 43, 28, 0.12); }
-  .menu-separator { height: 1px; margin: 4px 6px; background: var(--stroke-subtle); }
-  .menu-heading { @apply px-3 pt-1.5 pb-1 text-[11px] font-medium; color: var(--text-tertiary); }
+  .input:hover { background: var(--control-fill-hover); border-color: var(--control-stroke-bottom); }
+  .input:focus { background: var(--control-fill); border-color: var(--control-stroke-bottom); border-bottom: 2px solid var(--accent-500); }
+  .input::placeholder { color: var(--text-tertiary); }
+
+  /* ---- 芯片 / 徽章 ---- */
+  .chip { @apply inline-flex items-center px-2 py-0.5 text-xs font-normal; border-radius: var(--radius-control); background: var(--control-fill); color: var(--text-secondary); border: 1px solid var(--stroke-subtle); }
+  .chip-accent { @apply chip; background: var(--accent-50); color: var(--accent-500); border-color: transparent; font-weight: 600; }
+
+  /* ---- 菜单（Acrylic 浮层项）---- */
+  .menu-item { @apply w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-[13px] transition-colors; min-height: 34px; border-radius: var(--radius-control); color: var(--text-primary); }
+  .menu-item:hover { background: var(--surface-hover); }
+  .menu-item[data-active="true"] { background: var(--surface-selected); }
+  .menu-item-danger { color: var(--status-dead); }
+  .menu-item-danger:hover { background: var(--status-dead-bg); }
+  .menu-separator { height: 1px; margin: 4px 8px; background: var(--divider); }
+  .menu-heading { @apply px-3 pt-1.5 pb-1 text-[11px]; color: var(--text-tertiary); }
+
   .icon-button { @apply inline-flex items-center justify-center cursor-pointer transition-colors; width: 32px; height: 32px; border-radius: var(--radius-control); color: var(--text-secondary); }
   .icon-button:hover { background: var(--surface-hover); color: var(--text-primary); }
+  .icon-button:active { background: var(--control-fill-pressed); }
+
   .bg-accent { background: var(--accent-500); }
   .bg-accent-50 { background: var(--accent-50); }
   .text-accent { color: var(--accent-500); }
@@ -140,11 +243,117 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   .to-accent { --tw-gradient-to: var(--accent-600); }
 }
 
-.shadow-glass { box-shadow: var(--shadow-flyout); }
+.shadow-glass { box-shadow: var(--shadow-dialog); }
 .shadow-card { box-shadow: var(--shadow-card); }
 .drag-handle { cursor: grab; }
 .drag-handle:active { cursor: grabbing; }
 
 @keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
-.animate-pop { animation: pop .16s cubic-bezier(.2,.8,.2,1); }
+.animate-pop { animation: pop .18s cubic-bezier(.1,.9,.2,1); }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }
+
+/* ==========================================================================
+   语义色令牌：状态语义（P1-09）
+   ========================================================================== */
+:root {
+  --status-ok: #0f7b0f;
+  --status-ok-bg: rgba(15, 123, 15, 0.10);
+  --status-warn: #9a6700;
+  --status-warn-bg: rgba(154, 103, 0, 0.12);
+  --status-dead: #c42b1c;
+  --status-dead-bg: rgba(196, 43, 28, 0.10);
+  --status-redirect: #0078d4;
+  --status-redirect-bg: rgba(0, 120, 212, 0.10);
+  --status-unknown: rgba(0, 0, 0, 0.61);
+  --status-unknown-bg: rgba(0, 0, 0, 0.06);
+
+  --pane-left: 0.5;
+  --card-min-w: 200px;
+  --scrim: rgba(0, 0, 0, 0.30);
+}
+
+html.dark {
+  --status-ok: #6ee787;
+  --status-ok-bg: rgba(110, 231, 135, 0.14);
+  --status-warn: #f2cc60;
+  --status-warn-bg: rgba(242, 204, 96, 0.14);
+  --status-dead: #ff7b72;
+  --status-dead-bg: rgba(255, 123, 114, 0.14);
+  --status-redirect: #79c0ff;
+  --status-redirect-bg: rgba(121, 192, 255, 0.14);
+  --status-unknown: rgba(255, 255, 255, 0.55);
+  --status-unknown-bg: rgba(255, 255, 255, 0.08);
+  --scrim: rgba(0, 0, 0, 0.44);
+}
+
+/* ---- 语义芯片 / 徽章 ---- */
+.chip-ok { @apply chip; background: var(--status-ok-bg); color: var(--status-ok); }
+.chip-warn { @apply chip; background: var(--status-warn-bg); color: var(--status-warn); }
+.chip-danger { @apply chip; background: var(--status-dead-bg); color: var(--status-dead); }
+.chip-info { @apply chip; background: var(--status-redirect-bg); color: var(--status-redirect); }
+.badge {
+  @apply inline-flex items-center justify-center px-1.5 py-0.5 text-[10px] font-semibold tabular-nums;
+  min-width: 18px;
+  border-radius: 999px;
+  background: var(--accent-50);
+  color: var(--accent-500);
+  border: 1px solid transparent;
+}
+.status-dot { @apply inline-block shrink-0 rounded-full; width: 10px; height: 10px; }
+.status-dot-ok { background: var(--status-ok); }
+.status-dot-warn { background: var(--status-warn); }
+.status-dot-dead { background: var(--status-dead); }
+.status-dot-redirect { background: var(--status-redirect); }
+.status-dot-unknown { background: var(--status-unknown); }
+
+/* ---- 应用外壳 ---- */
+.app-topnav { background: var(--mica); border-bottom: 1px solid var(--stroke-subtle); }
+.app-sidebar { background: transparent; border-right: 1px solid var(--stroke-subtle); }
+
+/* ---- Win11 导航项：36px 行高 + 左侧 3px 圆头强调条 ---- */
+.nav-item {
+  @apply relative w-full flex items-center gap-3 px-3 text-left text-[13px] cursor-pointer transition-colors;
+  min-height: 36px;
+  border-radius: var(--radius-control);
+  color: var(--text-primary);
+}
+.nav-item:hover { background: var(--surface-hover); }
+.nav-item:active { background: var(--control-fill-pressed); }
+.nav-item[data-active="true"] { background: var(--surface-selected); font-weight: 600; }
+.nav-item[data-active="true"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 3px;
+  height: 16px;
+  border-radius: 2px;
+  transform: translateY(-50%);
+  background: var(--nav-indicator);
+}
+
+/* ---- Win11 顶部导航项（水平版强调指示条） ---- */
+.nav-tab {
+  @apply relative inline-flex items-center gap-2 h-8 px-3 text-[13px] cursor-pointer transition-colors;
+  border-radius: var(--radius-control);
+  color: var(--text-primary);
+}
+.nav-tab:hover { background: var(--surface-hover); }
+.nav-tab[data-active="true"] { background: var(--surface-selected); font-weight: 600; color: var(--accent-500); }
+.nav-tab[data-active="true"]::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  width: 16px;
+  height: 3px;
+  border-radius: 2px;
+  transform: translateX(-50%);
+  background: var(--nav-indicator);
+}
+
+/* ---- 专注模式（P0-09）---- */
+html.focus-mode { --card-min-w: 260px; }
+html.focus-mode .app-sidebar { display: none; }
+html.focus-mode .pane-toolbar-secondary { display: none; }
+html.focus-mode .app-topnav nav { display: none; }

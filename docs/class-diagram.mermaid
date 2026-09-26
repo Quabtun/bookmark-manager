@@ -1,0 +1,189 @@
+classDiagram
+    class Bookmark {
+        +string id
+        +string url
+        +string title
+        +string categoryId
+        +string[] tags
+        +string status
+        +boolean pinned
+    }
+
+    class PaneState {
+        +string searchQuery
+        +string statusFilter
+        +string readFilter
+        +string tagFilter
+        +string sortBy
+        +string sortOrder
+        +number page
+    }
+
+    class paneFilter {
+        <<utility>>
+        +SORT_FIELDS string[]
+        +DEFAULT_SORT_ORDER map
+        +STATUS_ORDER map
+        +matchesQuery(b, q) boolean
+        +sortBookmarks(list, sortBy, sortOrder) Bookmark[]
+        +computePane(ctx) Bookmark[]
+    }
+
+    class useBookmarksStore {
+        +Bookmark[] bookmarks
+        +PaneState leftPane
+        +PaneState rightPane
+        +filteredFor(side) Bookmark[]
+        +groupsFor(side) PaneGroup[]
+        +pagedFor(side) Bookmark[]
+        +pageInfoFor(side) PageInfo
+        +getPane(side) PaneState
+        +setPaneSort(side, field, order) void
+        +setPanePage(side, page) void
+        +paneToggle(side, id) void
+        +paneSize(side) number
+        +paneAdd(side, id) void
+        +paneClear(side) void
+        +paneSelectAll(side, ids) void
+        +smartFolderResults(id) Bookmark[]
+    }
+
+    class useViewStateStore {
+        +organizer ref
+        +selectLeft(key) void
+        +selectRight(key) void
+        +setLeftPaneWidth(ratio) void
+        +setPaneLayout(side, mode) void
+        +syncToSettings() void
+    }
+
+    class useSettingsStore {
+        +settings ref
+        +smartFolders SmartFolder[]
+        +organizer object
+        +save(patch) Promise
+    }
+
+    class useOverlay {
+        <<composable>>
+        +OverlayItem[] stack
+        +open(name, props) number
+        +close(id) void
+        +closeTop() void
+        +closeByName(name) void
+        +isOpen(name) boolean
+    }
+
+    class overlayRegistry {
+        <<module>>
+        +resolve(name) Component
+    }
+
+    class OverlayHost {
+        +render stack
+        +onEsc() void
+    }
+
+    class App {
+        +TopNavBar
+        +router-view
+        +toast
+    }
+
+    class TopNavBar {
+        +NAV_ITEMS
+        +openSpotlight() void
+    }
+
+    class HomeView {
+        +Sidebar
+        +PaneContainer
+        +BulkActionBar
+        +OverlayHost
+    }
+
+    class PaneContainer {
+        +OrganizerPane left
+        +PaneSplitter
+        +OrganizerPane right
+    }
+
+    class OrganizerPane {
+        +string side
+        +PaneToolbar
+        +CategoryTree
+        +BookmarkGrid
+        +PaneStatusBar
+    }
+
+    class PaneToolbar {
+        +string side
+        +ToolbarMenuButton x4
+    }
+
+    class BookmarkGrid {
+        +Bookmark[] items
+        +string layout
+        +cardHandlers map
+    }
+
+    class BookmarkCard {
+        +Bookmark bm
+        +string layout
+        +boolean selected
+        +boolean focused
+    }
+
+    class SmartFolderMenu {
+        +string side
+        +apply(id) void
+    }
+
+    class useSmartFolder {
+        <<composable>>
+        +save(side, name) Promise
+        +apply(side, id) void
+        +remove(id) Promise
+    }
+
+    App *-- TopNavBar
+    App *-- OverlayHost
+    App o-- HomeView : router-view
+    HomeView *-- PaneContainer
+    HomeView *-- BulkActionBar
+    HomeView *-- Sidebar
+    HomeView ..> useImport : uses
+    HomeView ..> useExport : uses
+    HomeView ..> useValidation : uses
+    HomeView ..> useAutoCategorize : uses
+    HomeView ..> useDedupe : uses
+    HomeView ..> useKeyboardShortcuts : uses
+    HomeView ..> useGridNavigation : uses
+    HomeView ..> useSpotlight : uses
+    HomeView ..> useHoverPreview : uses
+    HomeView ..> useDragDrop : uses
+    HomeView ..> useContextMenu : uses
+    HomeView ..> useOverlay : uses
+    PaneContainer *-- OrganizerPane : left
+    PaneContainer *-- OrganizerPane : right
+    OrganizerPane *-- PaneToolbar
+    OrganizerPane *-- BookmarkGrid
+    OrganizerPane *-- PaneStatusBar
+    PaneToolbar *-- ToolbarMenuButton
+    PaneToolbar *-- SmartFolderMenu
+    BookmarkGrid *-- BookmarkCard : renders once
+    BookmarkGrid ..> useBookmarksStore : filteredFor
+    BookmarkGrid ..> useBookmarksStore : pagedFor
+    useBookmarksStore ..> paneFilter : computePane
+    useBookmarksStore ..> useViewStateStore : selectedKey
+    useBookmarksStore ..> useSettingsStore : smartFolders
+    useViewStateStore ..> useSettingsStore : syncToSettings
+    useBookmarksStore *-- PaneState : leftPane
+    useBookmarksStore *-- PaneState : rightPane
+    useBookmarksStore o-- Bookmark
+    useOverlay ..> overlayRegistry : resolve
+    OverlayHost ..> useOverlay : stack
+    OverlayHost ..> overlayRegistry : resolve
+    useSmartFolder ..> useSettingsStore : save
+    useSmartFolder ..> useViewStateStore : selectRight
+    SmartFolderMenu ..> useSmartFolder : uses

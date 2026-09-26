@@ -1,3 +1,8 @@
+// 必须首行：Tauri 2 外壳下安装 window.api（invoke/on）真 IPC 桥接。
+// ES import 按书写顺序求值，放在最前才能保证早于 apiFallback 的演示兜底生效。
+import './utils/tauriApi.js'
+// 浏览器演示模式的 localStorage 版 window.api 兜底（非 Tauri 环境才会激活）。
+import './utils/apiFallback.js'
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
@@ -25,6 +30,12 @@ app.use(router)
 
 // 全局错误收集器：把 Vue 渲染错误直接显示到页面上，方便排查空白
 app.config.errorHandler = (err, instance, info) => {
+  // 浏览器演示模式下未实现的 IPC 通道会拒绝为 NOT_IMPLEMENTED_IN_WEB，
+  // apiFallback 已用 toast 提示过，这里不再弹红色错误横幅。
+  if (err && typeof err.message === 'string' && err.message.startsWith('NOT_IMPLEMENTED_IN_WEB:')) {
+    console.warn('[Vue error] 演示模式未实现通道：', err.message.slice('NOT_IMPLEMENTED_IN_WEB:'.length))
+    return
+  }
   console.error('[Vue error]', info, err)
   const root = document.getElementById('app')
   if (root) {

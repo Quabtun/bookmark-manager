@@ -1,21 +1,7 @@
 <template>
-  <div class="h-screen flex bg-theme">
-    <Sidebar
-      ref="sidebarRef"
-      @manage-categories="showCatMgr = true"
-      @new-folder="onSidebarNewFolder"
-      @new-child-folder="onSidebarNewChildFolder"
-      @toggle-preview="() => {}"
-      @open-snapshots="() => $toast?.('请在主页操作快照', 'info')"
-      @open-credentials="() => $toast?.('请在主页操作凭证', 'info')"
-      @open-cookies="() => $toast?.('请在主页操作 Cookie', 'info')"
-      @open-plugins="() => $toast?.('请在主页操作插件', 'info')"
-      @open-recycle="bm.showRecycled = true; bm.showArchived = false"
-      @close-recycle="bm.showRecycled = false"
-      @open-archive="bm.showArchived = true; bm.showRecycled = false"
-      @close-archive="bm.showArchived = false"
-      @new-smart-folder="() => {}"
-    />
+  <div class="h-full flex bg-theme">
+    <!-- 侧边栏已自包含：入口动作在组件内部自行派发，此处不再挂任何事件 -->
+    <Sidebar />
     <div class="flex-1 flex flex-col min-w-0">
     <!-- 顶栏 -->
     <div class="px-5 py-3 bg-[var(--surface-base)] border-b border-[var(--stroke-subtle)] flex items-center gap-3 shrink-0">
@@ -43,7 +29,7 @@
     <div v-show="step === 1" class="flex-1 overflow-y-auto p-6">
       <div class="max-w-3xl mx-auto space-y-5">
         <!-- 浏览器导入 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-1">🌐 从浏览器导入</h3>
           <p class="text-xs text-slate-400 mb-4">自动检测已安装的浏览器，一键导入书签</p>
           <div v-if="detectedBrowsers.length > 0" class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -62,7 +48,7 @@
         </section>
 
         <!-- 文件导入 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-1">📄 从文件导入</h3>
           <p class="text-xs text-slate-400 mb-4">支持多种格式的书签文件</p>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -90,7 +76,7 @@
         </section>
 
         <!-- 导入结果 -->
-        <section v-if="importResult" class="glass rounded-2xl p-5">
+        <section v-if="importResult" class="glass rounded-lg p-5">
           <div class="flex items-center gap-3 mb-3">
             <span class="text-2xl">✅</span>
             <div>
@@ -113,7 +99,7 @@
         <OrganizerPane
           side="left"
           @new-folder="onNewFolderInPane('left')"
-          @import="importHtml"
+          @import-html="importHtml"
           @add="openQuickAdd"
           @manage-categories="showCatMgr = true"
         />
@@ -133,7 +119,7 @@
     <div v-show="step === 3" class="flex-1 overflow-y-auto p-6">
       <div class="max-w-3xl mx-auto space-y-5">
         <!-- 导出单个分类 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-1">📁 导出单个分类</h3>
           <p class="text-xs text-slate-400 mb-4">选择一个分类，导出为浏览器可导入的 HTML 文件（含子分类文件夹）</p>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -150,7 +136,7 @@
         </section>
 
         <!-- 导出全部 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-1">📤 导出全部书签</h3>
           <p class="text-xs text-slate-400 mb-4">将所有书签导出为多种格式</p>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -174,7 +160,7 @@
         </section>
 
         <!-- 导入到浏览器指引 -->
-        <section class="glass rounded-2xl p-5">
+        <section class="glass rounded-lg p-5">
           <h3 class="font-semibold mb-1">🔌 导入到浏览器</h3>
           <p class="text-xs text-slate-400 mb-4">将导出的 HTML 文件导入到浏览器</p>
           <div class="space-y-3">
@@ -200,84 +186,7 @@
       </div>
     </div>
 
-    <!-- 镜像分类弹窗 -->
-    <teleport to="body">
-      <transition name="fade">
-        <div v-if="mirrorDialog.visible" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="mirrorDialog.visible = false">
-          <div class="w-full max-w-md glass rounded-2xl shadow-glass p-5 animate-slide-up">
-            <h3 class="text-lg font-semibold mb-1">📋 镜像分类</h3>
-            <p class="text-xs text-slate-400 mb-4">将「{{ mirrorDialog.sourceName }}」镜像到新分类，可选择是否同时复制书签</p>
-            <div class="space-y-3">
-              <div>
-                <label class="block text-xs text-slate-500 mb-1">新分类名称</label>
-                <input v-model="mirrorDialog.name" class="input text-sm w-full" />
-              </div>
-              <div>
-                <label class="block text-xs text-slate-500 mb-1">镜像到目标分类（留空则创建新分类）</label>
-                <select v-model="mirrorDialog.targetId" class="input text-sm w-full">
-                  <option value="">创建新分类</option>
-                  <option v-for="c in cats.sorted.filter(c => c.id !== mirrorDialog.sourceId)" :key="c.id" :value="c.id">{{ c.icon }} {{ c.name }}</option>
-                </select>
-              </div>
-              <label class="flex items-center gap-2 text-sm">
-                <input type="checkbox" v-model="mirrorDialog.copyBookmarks" class="rounded" />
-                <span>同时复制书签到目标分类（源分类书签会被移动）</span>
-              </label>
-            </div>
-            <div class="flex justify-end gap-2 mt-4">
-              <button @click="mirrorDialog.visible = false" class="btn-ghost">取消</button>
-              <button @click="doMirror" class="btn-accent">镜像</button>
-            </div>
-          </div>
-        </div>
-      </transition>
-    </teleport>
-
-    <!-- 加载遮罩 -->
-    <teleport to="body">
-      <transition name="fade">
-        <div v-if="ioLoading" class="fixed inset-0 z-[200] flex items-center justify-center bg-black/30 backdrop-blur-sm">
-          <div class="glass rounded-2xl px-6 py-4 flex items-center gap-3">
-            <div class="w-5 h-5 border-2 border-accent border-t-transparent rounded-full animate-spin"></div>
-            <span class="text-sm">{{ ioLoadingText }}</span>
-          </div>
-        </div>
-      </transition>
-    </teleport>
-
-    <!-- 结果弹窗 -->
-    <teleport to="body">
-      <transition name="fade">
-        <div v-if="resultDialog.visible" class="fixed inset-0 z-[200] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="resultDialog.visible = false">
-          <div class="w-full max-w-md glass rounded-2xl shadow-glass p-5 animate-slide-up">
-            <div class="text-center mb-3">
-              <div class="text-4xl mb-2">{{ resultDialog.icon }}</div>
-              <h3 class="text-lg font-semibold">{{ resultDialog.title }}</h3>
-            </div>
-            <div class="text-sm text-slate-600 dark:text-slate-300 text-center space-y-1">
-              <p>{{ resultDialog.message }}</p>
-              <p v-for="d in resultDialog.details" :key="d" class="text-xs text-slate-400">{{ d }}</p>
-            </div>
-            <button @click="resultDialog.visible = false" class="btn-accent w-full mt-4 justify-center">确定</button>
-          </div>
-        </div>
-      </transition>
-    </teleport>
-
-    <!-- 快速添加书签弹框 -->
-    <teleport to="body">
-      <div v-if="quickAddDialog.visible" class="fixed inset-0 z-[400] flex items-center justify-center bg-black/40 backdrop-blur-sm" @click.self="quickAddDialog.visible = false">
-        <div class="w-[400px] glass rounded-2xl shadow-glass p-5 animate-pop">
-          <h3 class="text-sm font-semibold mb-3">快速添加书签</h3>
-          <input v-model="quickAddDialog.url" @keydown.enter="submitQuickAdd" class="input text-sm mb-2 font-mono" placeholder="URL（自动从剪贴板读取）" ref="quickAddUrlInput" />
-          <input v-model="quickAddDialog.title" @keydown.enter="submitQuickAdd" class="input text-sm mb-3" placeholder="标题（可选）" />
-          <div class="flex justify-end gap-2">
-            <button @click="quickAddDialog.visible = false" class="btn-ghost text-xs">取消</button>
-            <button @click="submitQuickAdd" class="btn-accent text-xs" :disabled="!quickAddDialog.url.trim()">添加</button>
-          </div>
-        </div>
-      </div>
-    </teleport>
+    <!-- 镜像分类 / 加载遮罩 / 结果弹窗 / 快速添加 均已上浮到 OverlayHost，见 overlayRegistry -->
     <ContextMenu
       :open="bookmarkContext.visible"
       :x="bookmarkContext.x"
@@ -291,7 +200,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, reactive, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import OrganizerPane from '../components/OrganizerPane.vue'
 import CategoryManager from '../components/CategoryManager.vue'
@@ -300,11 +209,13 @@ import { useBookmarksStore } from '../stores/bookmarks.js'
 import { useCategoriesStore } from '../stores/categories.js'
 import { useUiStore } from '../stores/ui.js'
 import { useViewStateStore } from '../stores/viewState.js'
+import { useOverlay } from '../composables/useOverlay.js'
 
 const bm = useBookmarksStore()
 const cats = useCategoriesStore()
 const ui = useUiStore()
 const viewState = useViewStateStore()
+const overlay = useOverlay()
 
 // 导入结果 ref（供 importHtml 用）
 const importResultLocal = ref(null)
@@ -329,24 +240,22 @@ const organizerGridStyle = computed(() => ({
   gridTemplateColumns: '1fr 6px 1fr'
 }))
 const showCatMgr = ref(false)
-const sidebarRef = ref(null)
 
-function onSidebarNewFolder() {
-  if (window.$toast) window.$toast('请到 OrganizerPane 右键内"新建子文件夹"', 'info')
-}
-function onSidebarNewChildFolder(parentId, parentName) {
-  if (window.$toast) window.$toast(`请到 OrganizerPane 右键新建子文件夹（${parentName || ''}）`, 'info')
-}
-
-// 新建文件夹：左窗新建顶级，右窗新建顶级（用户可在 OrganizerPane 右键内创建子文件夹）
-async function onNewFolderInPane(side) {
-  // 弹一个最小化的输入框（Electron 不支持 window.prompt）
-  const name = window.prompt('输入文件夹名称')
-  if (!name || !name.trim()) return
-  const trimmed = name.trim()
+// 新建文件夹：Electron 不支持原生 prompt，统一走应用内浮层输入框（P1-08）
+function onNewFolderInPane(side) {
   const sel = side === 'left' ? viewState.organizer.leftSelectedKey : viewState.organizer.rightSelectedKey
-  let parentId = null
-  if (sel && sel !== 'all' && sel !== 'unclassified') parentId = sel
+  const parentId = sel && sel !== 'all' && sel !== 'unclassified' ? sel : null
+  overlay.open('prompt', {
+    title: '新建文件夹',
+    label: '文件夹名称',
+    placeholder: '输入文件夹名称',
+    onSubmit: (rawName) => createFolderInPane(side, rawName, parentId)
+  })
+}
+
+async function createFolderInPane(side, name, parentId) {
+  const trimmed = String(name || '').trim()
+  if (!trimmed) return
   const created = await cats.add({ name: trimmed, icon: '📁', color: '#64748b', parentId, tags: [], origin: 'manual' })
   if (created && created.id) {
     // 自动展开父节点
@@ -361,10 +270,7 @@ async function onNewFolderInPane(side) {
   }
 }
 
-// ---- 快速添加书签（与 HomeView 同款） ----
-const quickAddDialog = ref({ visible: false, url: '', title: '' })
-const quickAddUrlInput = ref(null)
-
+// ---- 快速添加书签（与 HomeView 同款，走 OverlayHost 的 quickAdd 浮层） ----
 async function openQuickAdd() {
   let clipboardUrl = ''
   try {
@@ -375,14 +281,17 @@ async function openQuickAdd() {
       clipboardUrl = clipboardUrl.trim()
     }
   } catch { /* 权限被拒就忽略 */ }
-  quickAddDialog.value = { visible: true, url: clipboardUrl, title: '' }
-  setTimeout(() => quickAddUrlInput.value?.focus(), 100)
+  overlay.open('quickAdd', { url: clipboardUrl, onSubmit: submitQuickAdd })
 }
 
-async function submitQuickAdd() {
-  const url = quickAddDialog.value.url.trim()
-  if (!url) return
-  const title = quickAddDialog.value.title.trim() || url
+/**
+ * QuickAddDialog 提交回调。
+ * @param {{url: string, title?: string}} payload
+ */
+async function submitQuickAdd(payload) {
+  const url = String(payload?.url || '').trim()
+  if (!url) return false
+  const title = String(payload?.title || '').trim() || url
   // 优先选当前右侧打开的手动分类；否则放入「未分类」
   const rkey = viewState.organizer.rightSelectedKey
   let categoryId = null
@@ -390,7 +299,6 @@ async function submitQuickAdd() {
     categoryId = rkey
   }
   await bm.add({ url, title, categoryId, manualSet: true })
-  quickAddDialog.value = { visible: false, url: '', title: '' }
   window.$toast?.('书签已添加', 'success')
 }
 
@@ -563,26 +471,29 @@ async function deleteCategory(c) {
   window.$toast('已删除分类', 'info')
 }
 
-// ---- 镜像分类 ----
-const mirrorDialog = reactive({ visible: false, sourceId: '', sourceName: '', name: '', targetId: '', copyBookmarks: false })
-
+// ---- 镜像分类（走 OverlayHost 的 mirror 浮层） ----
 function mirrorCategory(c) {
-  mirrorDialog.visible = true
-  mirrorDialog.sourceId = c.id
-  mirrorDialog.sourceName = c.name
-  mirrorDialog.name = c.name + ' (镜像)'
-  mirrorDialog.targetId = ''
-  mirrorDialog.copyBookmarks = false
+  overlay.open('mirror', {
+    sourceId: c.id,
+    sourceName: c.name,
+    defaultName: c.name + ' (镜像)',
+    categories: cats.sorted.filter((x) => x.id !== c.id),
+    onSubmit: doMirror
+  })
 }
 
-async function doMirror() {
-  const source = cats.byId[mirrorDialog.sourceId]
+/**
+ * MirrorCategoryDialog 提交回调。
+ * @param {{sourceId: string, name?: string, targetId?: string, copyBookmarks?: boolean}} payload
+ */
+async function doMirror(payload) {
+  const source = cats.byId[payload?.sourceId]
   if (!source) return
-  let targetId = mirrorDialog.targetId
+  let targetId = payload?.targetId
   // 如果未选目标，创建新分类
   if (!targetId) {
     const newCat = await cats.add({
-      name: mirrorDialog.name || source.name + ' (镜像)',
+      name: payload?.name || source.name + ' (镜像)',
       icon: source.icon,
       color: source.color,
       tags: [...(source.tags || [])]
@@ -597,7 +508,7 @@ async function doMirror() {
     }
   }
   // 复制书签
-  if (mirrorDialog.copyBookmarks) {
+  if (payload?.copyBookmarks) {
     const sourceBms = bm.bookmarks.filter(b => b.categoryId === source.id && !b.recycled)
     for (const b of sourceBms) {
       await bm.moveToCategory(b.id, targetId, { manual: true })
@@ -606,7 +517,6 @@ async function doMirror() {
   } else {
     window.$toast('已镜像分类结构（含标签）', 'success')
   }
-  mirrorDialog.visible = false
 }
 
 // ---- 分类状态保存/恢复（快照）----
@@ -662,6 +572,21 @@ const ioLoading = ref(false)
 const ioLoadingText = ref('')
 const detectedBrowsers = ref([])
 const importResult = ref(null)
+
+// 加载遮罩：ioLoading 仍作为按钮 disabled 的唯一判据，
+// 由 watch 同步到 OverlayHost 的 loading 浮层（closable:false，任务中不可被 ESC 关掉）。
+let loadingId = 0
+watch(ioLoading, (on) => {
+  if (on) {
+    loadingId = overlay.open('loading', { text: ioLoadingText.value }, { closable: false })
+  } else if (loadingId) {
+    overlay.close(loadingId)
+    loadingId = 0
+  }
+})
+onUnmounted(() => {
+  if (loadingId) overlay.close(loadingId)
+})
 
 function getDesktopApi() {
   if (!window.api || typeof window.api.invoke !== 'function') {
@@ -754,9 +679,8 @@ async function exportMarkdown() {
 }
 
 // ---- 工具函数 ----
-const resultDialog = reactive({ visible: false, title: '', icon: '', message: '', details: [] })
 function showResult(title, icon, message, details = []) {
-  Object.assign(resultDialog, { visible: true, title, icon, message, details })
+  overlay.open('result', { title, icon, message, details })
 }
 
 function downloadBlob(content, filename, type) {

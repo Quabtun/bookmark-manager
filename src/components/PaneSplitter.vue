@@ -1,18 +1,23 @@
 <template>
   <div
     class="w-1.5 flex-shrink-0 cursor-col-resize bg-transparent hover:bg-accent/30 transition-colors relative z-10"
+    title="拖动调整左右窗宽度（25% ~ 75%）"
     @mousedown.prevent="startDrag"
   >
-    <div class="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-slate-300/40 dark:bg-slate-600/40"></div>
+    <div class="absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-[var(--stroke-strong)]"></div>
   </div>
 </template>
 
 <script setup>
 const props = defineProps({
   /** 0..1，左侧分栏占容器的比例 */
-  modelValue: { type: Number, default: 0.42 }
+  modelValue: { type: Number, default: 0.5 }
 })
 const emit = defineEmits(['update:modelValue', 'drag-start', 'drag-end'])
+
+/** 与 viewState.setLeftPaneWidth 的 clamp 保持一致 */
+const MIN_RATIO = 0.25
+const MAX_RATIO = 0.75
 
 let dragging = false
 let startX = 0
@@ -36,7 +41,7 @@ function onDrag(e) {
   const rect = container?.getBoundingClientRect()
   if (!rect || rect.width <= 0) return
   const deltaRatio = (e.clientX - startX) / rect.width
-  const next = Math.max(0.2, Math.min(0.7, startRatio + deltaRatio))
+  const next = Math.max(MIN_RATIO, Math.min(MAX_RATIO, startRatio + deltaRatio))
   emit('update:modelValue', next)
 }
 

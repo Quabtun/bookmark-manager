@@ -1,0 +1,139 @@
+%% ============================================================
+%% ① 分栏搜索 / 筛选从输入到渲染的完整链路
+%% ============================================================
+sequenceDiagram
+    actor U as 用户
+    participant PT as PaneToolbar(side=left)
+    participant OP as OrganizerPane(left)
+    participant ST as useBookmarksStore
+    participant VS as useViewStateStore
+    participant PF as paneFilter.js
+    participant BG as BookmarkGrid
+    participant BC as BookmarkCard
+
+    U->>PT: 在左窗搜索框输入 "git"
+    PT->>ST: getPane('left') → pane (reactive)
+    PT->>ST: pane.searchQuery = 'git'  (v-model 直写)
+    Note over ST: leftPane 是 reactive，属性写入触发依赖
+
+    ST->>ST: filteredLeft (computed) 失效
+    ST->>VS: organizer.leftSelectedKey (读分类范围)
+    alt key 以 'smart:' 开头
+        ST->>ST: base = smartFolderResults(id)
+    else 普通分类
+        ST->>ST: base = 分类树 descendantIds 过滤
+    end
+    ST->>PF: computePane({ bookmarks: base, pane, ... })
+    PF->>PF: statusFilter → readFilter → tagFilter → searchQuery
+    PF->>PF: sortBookmarks(list, pane.sortBy, pane.sortOrder)
+    Note over PF: pinned 书签始终前置；sortBy 走 SORT_FIELDS 白名单
+    PF-->>ST: Bookmark[] (已筛选+排序)
+
+    ST->>ST: 按 pane.page 切片 → pagedFor('left')
+    OP->>ST: filteredFor('left') / pagedFor('left') / pageInfoFor('left')
+    Note over OP: OrganizerPane 不再自算 filteredBookmarks（已删除）
+    OP->>BG: :items="pagedFor('left')" :layout="layout" :selected-ids="paneSet('left')"
+    BG->>BC: v-for 渲染（全项目唯一渲染点）
+    BC-->>U: 左窗列表更新
+
+    Note over ST: rightPane 未被触碰 → filteredRight 命中缓存 → 右窗零重算
+
+    U->>PT: 点击排序下拉选「标题」
+    PT->>ST: setPaneSort('left', 'title')
+    ST->>ST: 白名单校验 → sortBy='title' sortOrder='asc'(默认方向)
+    ST-->>BG: 重新切片 → 左窗重排
+    U->>PT: 再次点击「标题」
+    PT->>ST: setPaneSort('left', 'title')
+    ST->>ST: 同字段 → sortOrder 翻转 asc↔desc
+    ST-->>BG: 左窗反向重排（右窗不变）
+
+
+%% ============================================================
+%% ② 侧边栏入口 → OverlayHost → 面板打开
+%% ============================================================
+sequenceDiagram
+    actor U as 用户
+    participant SB as Sidebar
+    participant HV as HomeView
+    participant UO as useOverlay (模块单例)
+    participant OH as OverlayHost
+    participant REG as overlayRegistry
+    participant SP as SnapshotPanel
+
+    U->>SB: 点击「📸 快照」
+    SB->>HV: emit('action', 'snapshots')
+    HV->>HV: onSidebarAction(key) 查 SIDEBAR_ACTIONS 表
+    Note over HV: 原 onSidebarOpenSnapshots 的 toast 已删除
+    HV->>UO: open('snapshot')
+    UO->>UO: stack.push({ id: ++seed, name:'snapshot', props:{}, closable:true })
+    UO-->>HV: 返回 id
+
+    UO-->>OH: stack 变更（响应式）
+    OH->>REG: resolve('snapshot')
+    REG-->>OH: { component: SnapshotPanel, type: 'modal' }
+    OH->>OH: zIndex = 400 + index * 10
+    OH->>SP: component :is="SnapshotPanel" :model-value="true" @update:model-value="close(id)"
+    Note over OH,SP: 存量 v-model 面板无需改一行代码
+    SP-->>U: 快照面板展示（可回滚）
+
+    U->>OH: 按下 ESC
+    OH->>UO: closeTop()
+    UO->>UO: stack.pop()
+    UO-->>OH: stack 变更
+    OH->>SP: 卸载
+    OH-->>U: 仅关闭最上层，下层浮层保留
+
+    U->>SB: 点击「🍪 Cookie」→ open('cookie') → CookiePanel
+    U->>SB: 点击「🧩 插件」→ open('plugin') → PluginManager
+    U->>SB: 点击「🔑 凭证」→ open('credential') → CredentialPanel
+    Note over SB,HV: 6 入口全部由 SIDEBAR_ITEMS 配置驱动，无 toast 残留
+
+
+%% ============================================================
+%% ③ 智能文件夹保存 → 应用
+%% ============================================================
+sequenceDiagram
+    actor U as 用户
+    participant SM as SmartFolderMenu(right)
+    participant US as useSmartFolder
+    participant ST as useBookmarksStore
+    participant SS as useSettingsStore
+    participant UO as useOverlay
+    participant SD as SmartFolderDialog
+    participant VS as useViewStateStore
+    participant BG as BookmarkGrid(right)
+
+    rect rgb(240, 248, 255)
+    Note over U,SD: 【阶段一】保存
+    U->>SM: 点「📌 智能夹▾」→「保存当前筛选为智能文件夹」
+    SM->>US: openSaveDialog('right')
+    US->>UO: open('smartFolder', { side:'right', summary })
+    UO-->>SD: 挂载弹窗（props.side='right'）
+    US->>ST: getPane('right') 读取当前窗筛选条件
+    ST-->>US: { searchQuery, statusFilter, readFilter, tagFilter }
+    US-->>SD: 条件摘要展示（替代原读全局 bm.searchQuery）
+    U->>SD: 输入名称「GitHub 相关」→ 点保存
+    SD->>US: emit('submit', name)
+    US->>SS: save({ smartFolders: [...old, { id:'sf-'+Date.now(), name, ...pane }] })
+    SS->>SS: deep watch 防抖 200ms → settings:save 落盘
+    US->>UO: close(smartFolderId)
+    US-->>U: toast「智能文件夹已保存」
+    end
+
+    rect rgb(245, 255, 245)
+    Note over U,BG: 【阶段二】应用
+    U->>SM: 点「📌 智能夹▾」→ 选中「GitHub 相关」
+    SM->>US: apply('right', 'sf-1712...')
+    US->>VS: selectRight('smart:sf-1712...')
+    VS->>VS: organizer.rightSelectedKey = 'smart:sf-...'
+    VS->>SS: syncToSettings() → settings.organizer 落盘（重启保持）
+
+    VS-->>ST: filteredRight (computed) 依赖变更
+    ST->>ST: 识别 'smart:' 前缀
+    ST->>ST: base = smartFolderResults('sf-1712...')
+    ST->>ST: computePane(base, rightPane) → 叠加当前窗筛选
+    ST-->>BG: pagedFor('right')
+    BG-->>U: 右窗渲染智能文件夹结果集
+
+    Note over US,SS: 在设置页删除 → settings.smartFolders 变更 → SmartFolderMenu 计算属性自动同步消失
+    end
