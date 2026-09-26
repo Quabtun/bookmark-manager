@@ -140,7 +140,7 @@ impl Host {
             .collect()
     }
 
-    fn frames_named(&self, method: &str) -> Vec<Value> {
+    pub(crate) fn frames_named(&self, method: &str) -> Vec<Value> {
         self.frames
             .lock()
             .unwrap()
@@ -1616,158 +1616,12 @@ fn t05a_concurrent_writes_are_atomic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 证明「Node 未迁移复合通道」与「Rust 原生复合通道」的**锁不相交**（T05-b 后仍存活的分叉）。
-///
-/// ## 为什么必须换掉原来驱动 `bm:update` 的写法
-/// T05-a 时本用例用 `bm:update` 代表「Node 侧路径」，因为当时它确实还由 Node 处理。
-/// **T05-b 把 `bm:add` / `bm:update` / `bm:updateBatch` 迁到了 Rust**，生产形态下
-/// `bm_call('bm:update')` 直接命中 `cmds::dispatch_store`，Node 同名 handler **不再执行**。
-/// 继续用 `bm:update` 驱动，测的就是一条生产上已经死的路径 —— 结论会失真。
-///
-/// 本轮改用 **`snap:restore`**：它是 T05-b 之后**仍未迁移**、生产上**仍然活跃**的
-/// Node 复合通道（读全量 → 改 → 写全量），形态与 `io:import*` / `classify:apply` 同类。
-///
-/// ## 分叉的形状（两把锁在两个进程里，互不知情）
-/// - **Rust 原生复合通道**：`owned_write` 持 `store.lock_domain(kind)` 跨越「读 → 改 → 写」。
-/// - **Node 未迁移复合通道**：`safeHandleTx` 持 **Node 进程内** 的 `AsyncMutex`，
-///   末端 `saveBookmarks()` → `store.write` 一次宿主 RPC。`store.write` **不拿 Rust 的域事务锁**
-///   （store.rs 顶部文档明确禁止 —— `std::sync::Mutex` 不可重入，复合操作持锁期间再调会自锁）。
-///
-/// 于是：**Rust↔Rust 串行、Node↔Node 串行，但 Rust↔Node 完全不串行**。
-/// 又因为 Node 侧读的是 fs、Rust 侧读的是缓存，同一域存在两个互相看不见的临界区。
-///
-/// ## 判据（确定性，不依赖时序）
-/// 测试线程持有 Rust 域事务锁期间：
-/// - `snap:restore`（Node 复合）**仍能完成，且改动真的落盘** ⇒ 它绕过了 Rust 那把锁；
-/// - `bm:delete`（Rust 复合）**被阻塞** ⇒ 它确实需要那把锁。
-///
-/// 两者同时成立 ⇒ 两类临界区可互相覆盖，是**实测确认**而非「理论上」。
-///
-/// ## 可达性
-/// 默认 `BM_RUST_DOMAINS=none` 下不可达（Rust 不接管，所有写都走 Node 那把锁，自洽）。
-/// 文档 `docs/TAURI_MIGRATION.md:137` 已记为「翻转开关前需处理」，本用例为该结论留证。
-#[test]
-#[ignore] // 记录已知分叉，不是回归失败；翻转域开关前根治后才应转绿
-fn t05b_host_path_fork_is_real() {
-    let dir = temp_dir("t05b-fork");
-    let host = start("bookmarks", &dir);
-    let store = Arc::clone(host.store());
-
-    let seed: Vec<Value> = (0..100)
-        .map(|i| {
-            json!({
-                "id": format!("bm-{i}"),
-                "url": format!("https://example.com/{i}"),
-                "title": format!("t{i}"),
-                "categoryId": "cat-0"
-            })
-        })
-        .collect();
-    let saved = host.ask("bm:save", vec![Value::Array(seed.clone())]);
-    assert_eq!(saved["result"], json!(true), "播种失败：{saved}");
-
-    // 造一个可观察的改动目标：把 bm-0 的分类改成 cat-9，稍后由 snap:restore 还原回 cat-0
-    let snap = host.ask("snap:create", vec![Value::Array(seed), json!({ "name": "qa", "kind": "manual" })]);
-    // 注意：ask 返回的是整帧 `{"id":..,"ok":..,"result":..}`，业务值在 `result` 里
-    let snap_id = snap
-        .get("result")
-        .and_then(|v| v.get("id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("snap:create 未返回 id：{snap}"))
-        .to_string();
-    println!("[QA T05-b 分叉] 快照 {snap_id} 已建");
-
-    let moved = crate::cmds::dispatch_store(
-        &store,
-        "bm:update",
-        &[json!("bm-0"), json!({ "categoryId": "cat-9" })],
-    );
-    let moved = moved.expect("owned=bookmarks 时 bm:update 必须由 Rust 处理");
-    assert!(
-        moved.as_ref().map(|v| v["error"].is_null()).unwrap_or(false),
-        "Rust 侧 bm:update 失败：{moved:?}"
-    );
-    let cat_now = |s: &Arc<crate::store::Store>| -> String {
-        s.get(crate::models::Kind::Bookmarks)
-            .unwrap()
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|b| b.get("categoryId"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("?")
-            .to_string()
-    };
-    assert_eq!(cat_now(&store), "cat-9", "前置改动未生效，后续判据无意义");
-
-    // ---- 测试线程持有 Rust 域事务锁 ----
-    let guard = store
-        .lock_domain(crate::models::Kind::Bookmarks)
-        .expect("取域事务锁失败");
-
-    // A. Node 未迁移复合通道：主线程直接问即可（判据是「能不能过锁」而非时序）。
-    let restored = host.ask("snap:restore", vec![json!(snap_id)]);
-    let restored_value = restored["result"].clone();
-    let node_label = if restored_value["error"].is_null() {
-        format!("完成 {restored_value}")
-    } else {
-        format!("异常 {restored_value}")
-    };
-    println!("[QA T05-b 分叉] 持锁期间 → Node 复合通道(snap:restore): {node_label}");
-    assert!(
-        restored_value["error"].is_null(),
-        "Node 复合通道只拿 Node 进程内的 AsyncMutex，拿不到 Rust 的域事务锁，\
-         持锁期间应仍能完成。若它也被阻塞，说明两侧锁已打通、分叉已根治 —— 应更新本用例与结论"
-    );
-    // 关键：不只是「调用返回了」，而是**改动真的落盘了** —— 证明写确实绕过了 Rust 那把锁
-    assert_eq!(
-        cat_now(&store),
-        "cat-0",
-        "持锁期间 Node 复合通道的写必须真的落盘；若没落盘，本用例证明不了分叉"
-    );
-
-    // B. Rust 原生复合通道：另一线程发起，持锁期间应被阻塞。
-    //    注意不能把 `host` 传进线程 —— Host 持有 `MutexGuard`，不是 Send。
-    let (tx_rust, rx_rust) = std::sync::mpsc::channel();
-    let st = Arc::clone(&store);
-    let handle = std::thread::spawn(move || {
-        let r = crate::cmds::dispatch_store(&st, "bm:delete", &[json!("bm-1")]);
-        let _ = tx_rust.send(r);
-    });
-
-    let rust_done = rx_rust.recv_timeout(Duration::from_secs(2));
-    println!(
-        "[QA T05-b 分叉] 持锁期间 → Rust 复合通道(bm:delete): {}",
-        if rust_done.is_ok() { "完成" } else { "阻塞" }
-    );
-    assert!(
-        rust_done.is_err(),
-        "Rust 复合通道必须持域事务锁，持锁期间应被阻塞。\
-         若它完成了，说明锁没有跨越整个复合操作 —— T05-a 的并发 bug 又回来了"
-    );
-
-    drop(guard); // 放锁，让被阻塞的 B 跑完
-    assert!(
-        rx_rust.recv_timeout(Duration::from_secs(5)).is_ok(),
-        "放锁后 bm:delete 应能立即完成（否则是死锁，不是串行化）"
-    );
-    let _ = handle.join();
-
-    // 放锁后 B 必须能跑完，且两条路径的改动都应生效：还原回 cat-0 + 删掉 bm-1
-    let final_list = store.get(crate::models::Kind::Bookmarks).unwrap();
-    let arr = final_list.as_array().unwrap();
-    println!(
-        "[QA T05-b 分叉] 放锁后：剩 {} 条（还原 1 条 + 原生删 1 条，均无损时 99）",
-        arr.len()
-    );
-    assert_eq!(arr.len(), 99, "放锁后两条路径的改动都应生效");
-    assert_eq!(
-        arr.first().and_then(|b| b.get("categoryId")).and_then(|v| v.as_str()),
-        Some("cat-0"),
-        "Node 侧的还原不能被 Rust 侧的删除覆盖"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
+/// T05-b 的 tripwire `t05b_host_path_fork_is_real`（#[ignore]）已在批 2（T06）**转正**：
+/// 它当年证明「侧车复合写绕过 Rust 域锁」的分叉，已由
+/// `cmds.rs` 的 `io.importBatch` / `io.importReplace` / `snap.restoreCategories`
+/// RPC + `store.write` 进锁根治。判据反转后的回归用例见 `qa_batch2.rs`
+/// （`t06_composite_writers_share_one_domain_lock` 与 `t06_snap_restore_routes_through_rust_rpc`）。
+/// 本用例的原始版本保留在 git 历史（T05-b 提交）。
 
 /// `bm:updateBatch` 的**语义**在 Rust 原生路径与 Node 路径下必须逐字段一致（T05-b 差分）。
 ///

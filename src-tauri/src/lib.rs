@@ -24,6 +24,10 @@ mod qa_e2e;
 // all/none 终态等价、以及 none 回滚通道可用性。用 --ignored 跑（需真实 Node 宿主）。
 #[cfg(test)]
 mod qa_t05c;
+// T06（批 2）验收：导入/快照恢复复合写通道的语义、分叉根治（原 T05-b tripwire
+// 的判据反转转正）、none 回退路径。
+#[cfg(test)]
+mod qa_batch2;
 mod jsonio;
 mod models;
 mod paths;

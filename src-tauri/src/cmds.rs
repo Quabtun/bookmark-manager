@@ -17,6 +17,14 @@
 //! - T05-b（本批）：`bm:add` / `bm:update` / `bm:updateBatch` —— 带 favicon/截图富化编排。
 //!   富化不在 Rust 侧做（要用 Node 的网络与窗口能力），而是**写盘完成后** spawn 一个
 //!   `bm:enrich` 交给侧车；侧车落盘用字段级 `store.patch`，不整域回写。
+//! - 批 2：`io.importBatch` / `io.importReplace` / `snap.restoreCategories` 三个
+//!   **侧车反向 RPC**（不是前端通道，入口仍是侧车持有的 `io:import*` / `snap:restore`）。
+//!   根治「残留分叉」：侧车原实现是「读镜像 → 改 → 经 hostWrite 整域写回」，持的是
+//!   Node 的 Promise 链锁，与 Rust 域锁内复合操作并发会互相覆盖（lost update），即
+//!   `qa_e2e::t05b_host_path_fork_is_real` 记录的分叉。根治 = 复合操作整体移进 Rust
+//!   域锁；侧车只留对话框 / GBK 解码 / HTML·CSV 解析 / 分类建议（纯计算或只读）。
+//!   同批 `store.write` 进域锁：classify:apply / settings:save 等剩余 hostWrite 调用方
+//!   都是「整域替换」语义，持锁写入后不再有锁外写盘。
 //!
 //! ## 一处刻意的缩范围：`settings:save` 不迁（12 → 11）
 //! 设计文档列了 12 个写通道，其中 `settings:save`（ipc.js:1050）额外要调一行
@@ -970,6 +978,12 @@ pub fn handle_host(
         "store.patch" => Some(store_patch(store, params)),
         "store.setDataDir" => Some(store_set_data_dir(store, params)),
         "store.getDataDir" => Some(store_get_data_dir(store)),
+        // 批 2：导入 / 快照恢复的复合写（见下方各函数文档）。
+        // 失败语义与 store.write 一致：参数/业务问题 → Ok({error})（Node safeHandle
+        // 捕获成错误对象）；基础设施故障 → Err（Node 抛出）。
+        "io.importBatch" => Some(host_import_batch(store, params)),
+        "io.importReplace" => Some(host_import_replace(store, params)),
+        "snap.restoreCategories" => Some(host_restore_categories(store, params)),
         _ => None,
     }
 }
@@ -990,6 +1004,12 @@ fn store_read(store: &Arc<Store>, params: &Json) -> Result<Json, String> {
 ///
 /// 未接管的域返回 `owned:false`，Node 侧 store.js 会静默回退到 fs 写；
 /// 已接管但写盘失败则 `Err`（Node 侧抛出，由 `safeHandle` 转成 `{error}`）。
+///
+/// 批 2 起进入域事务锁：hostWrite 的调用方（classify:apply / settings:save /
+/// 导入回退路径等）持的是 Node 域锁，若此处不与 Rust 复合操作互斥，两边会基于
+/// 各自读到的旧快照互相覆盖（`qa_e2e::t05b_host_path_fork_is_real` 的分叉）。
+/// 锁序只有「Node 锁 → Rust 锁」一个方向（Rust 复合操作绝不反向请求 Node 锁），
+/// 不存在死锁环。
 fn store_write(store: &Arc<Store>, params: &Json) -> Result<Json, String> {
     let kind = parse_kind(params)?;
     let data = params
@@ -999,6 +1019,7 @@ fn store_write(store: &Arc<Store>, params: &Json) -> Result<Json, String> {
     if !store.owns(kind) {
         return Ok(json!({ "owned": false, "ok": false }));
     }
+    let _guard = store.lock_domain(kind).map_err(|e| e.to_string())?;
     store.set(kind, data).map_err(|e| e.to_string())?;
     Ok(json!({ "owned": true, "ok": true }))
 }
@@ -1045,6 +1066,429 @@ fn store_get_data_dir(store: &Arc<Store>) -> Result<Json, String> {
         "current": store.data_dir().to_string_lossy(),
         "default": store.default_dir().to_string_lossy()
     }))
+}
+
+// ---------------------------------------------------------------------------
+// 批 2：导入 / 快照恢复的复合写通道（侧车反向 RPC，入口仍在侧车）
+// ---------------------------------------------------------------------------
+
+/// JS `(url || '').toLowerCase().trim()`：导入去重键。
+///
+/// 注：JS `trim()` 还会剥 \u{FEFF}（BOM），`char::is_whitespace` 不含它；
+/// 去重键是启发式而非安全边界，该差异可忽略。`to_lowercase` 与 JS 同为
+/// Unicode 全表小写（非 ASCII lower）。
+fn normalize_url_key(url: &str) -> String {
+    url.trim().to_lowercase()
+}
+
+/// 复刻 Node `genId('cat-import')`（ipc.js:652）：`cat-import-{millis}-{rand36}`。
+///
+/// Rust 无 rand 依赖：纳秒低位 ^ 进程内原子序数后转 base36。Node 的
+/// `Math.random().toString(36).slice(2, 5)` 是 2~4 位，这里 3~6 位，同批内
+/// 由序数保证不重复 —— id 只要求唯一，不要求可复现。
+fn gen_import_cat_id(millis: u64) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let mut v = SEQ.fetch_add(1, Ordering::Relaxed) ^ nanos;
+    if v == 0 {
+        v = 1; // 避免 rand 段为空串
+    }
+    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = Vec::new();
+    while v > 0 {
+        buf.push(CHARS[(v % 36) as usize]);
+        v /= 36;
+    }
+    let rand_part: String = buf.iter().map(|&b| b as char).collect();
+    format!("cat-import-{millis}-{rand_part}")
+}
+
+/// 复刻 ipc.js `ensureCategoryForFolder`（:640）的单级查找：
+/// 按 `(name, parentId)` 精确匹配（parentId 严格相等，`null` 即根）。
+/// 命中复用既有 id，未命中创建（字段逐字对齐 :651-658）。
+fn ensure_category_level(
+    cats: &mut Vec<Json>,
+    name: &str,
+    parent_json: &Json,
+    millis: u64,
+) -> Result<String, Json> {
+    let existing = cats.iter().find(|c| {
+        c.get("name").and_then(|n| n.as_str()) == Some(name)
+            && c.get("parentId").unwrap_or(&NULL) == parent_json
+    });
+    if let Some(hit) = existing {
+        return Ok(hit
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string());
+    }
+    let id = gen_import_cat_id(millis);
+    cats.push(json!({
+        "id": id,
+        "name": name,
+        "icon": "📁",
+        "color": "#64748b",
+        "order": cats.len(),
+        "parentId": parent_json,
+        "tags": [],
+        // 标记为导入来源：左窗分类树；不会被右窗的 manualTree 显示
+        "origin": "imported",
+        "manual": false
+    }));
+    Ok(id)
+}
+
+/// `io.importBatch {folders, items}` → `{imported, skipped, parsed, categoriesCreated}`。
+///
+/// 服务四个「追加式」导入通道（侧车 ipc.js 的 `io:importFromBrowser` / `importHtml` /
+/// `importCsv` / `importPocketCsv`）。`items` / `folders` 由侧车解析构造（文件对话框、
+/// GBK 解码、HTML/CSV 解析、suggestCategory 全留在 Node —— 解析器语义零复刻），
+/// Rust 只做域锁内的「建分类 → 查重 → 追加 → 落盘」：
+///
+/// - `folders`: `[{key, parts: ["开发工具","前端"]}]` —— 层级分类路径，逐级
+///   ensure（复用既有分类或创建 `cat-import-*`），`key → 末级分类 id` 进映射；
+/// - `items`: 完整书签候选（id/url/字段由 Node 补齐），`categoryId` 可为 `"@key"`
+///   引用 folder 映射，解析失败兜底 `"cat-other"`（对齐 Node 版 `ensureCategoryForFolder`
+///   恒返回有效 id 的约定）。
+///
+/// 去重与跳过语义（对齐 ipc.js 各导入循环）：URL 规范化键（lowercase+trim）为空、
+/// 或与现有/本批重复 → `skipped`。**有意收紧**：非 http/https 的新条目也计入
+/// `skipped` 而非照单导入 —— Node 旧路径会把 `javascript:` 一并写盘，而 `bm:save`
+/// 对新增条目校验协议，导入后下一次 persistAll 会整批失败；在导入入口即拒并让
+/// skipped 计数可见，两处语义自洽。
+fn host_import_batch(store: &Arc<Store>, params: &Json) -> Result<Json, String> {
+    let items = match params.get("items") {
+        Some(Value::Array(list)) => list,
+        _ => return Ok(error_value("导入数据格式无效：items 必须是数组")),
+    };
+    let folders = params.get("folders").cloned().unwrap_or(json!([]));
+    let folders = match folders.as_array() {
+        Some(list) => list,
+        None => return Ok(error_value("导入数据格式无效：folders 必须是数组")),
+    };
+
+    // 结构校验在进锁之前：每条必须 object + 合法 id + 非空字符串 url。
+    // 非法结构说明侧车解析层有 bug，整批拒绝（与 bm:save 的批量校验语义一致）。
+    for item in items {
+        if !item.is_object()
+            || !is_valid_id(item.get("id").unwrap_or(&NULL))
+            || !item
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        {
+            return Ok(error_value("导入数据格式无效：存在缺少合法 id/url 的条目"));
+        }
+    }
+    for folder in folders {
+        let parts_ok = folder
+            .get("parts")
+            .and_then(|v| v.as_array())
+            .map(|parts| {
+                !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|p| p.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+            })
+            .unwrap_or(false);
+        let key_ok = folder
+            .get("key")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if !parts_ok || !key_ok {
+            return Ok(error_value("导入数据格式无效：folders 条目缺少 key/parts"));
+        }
+    }
+
+    if !store.owns(Kind::Bookmarks) {
+        return Ok(error_value("书签域未由 Rust 接管，导入通道不可用"));
+    }
+    let need_categories = !folders.is_empty();
+    if need_categories && !store.owns(Kind::Categories) {
+        return Ok(error_value("分类域未由 Rust 接管，无法创建导入分类"));
+    }
+
+    // 域事务锁：锁序与 Node `DOMAIN_ORDER`（bookmarks → categories）一致，全仓
+    // 复合操作固定同序，不会成环。锁必须跨越「读分类 → 建分类 → 读书签 → 追加 → 双写」。
+    let guard_bookmarks = match store.lock_domain(Kind::Bookmarks) {
+        Ok(g) => g,
+        Err(err) => return Ok(as_error_value(err)),
+    };
+    let guard_categories = if need_categories {
+        match store.lock_domain(Kind::Categories) {
+            Ok(g) => Some(g),
+            Err(err) => return Ok(as_error_value(err)),
+        }
+    } else {
+        None
+    };
+
+    let millis = now_millis();
+
+    // ---- 阶段一：层级分类（在 categories 权威数据上 ensure）----
+    let mut mapping: HashMap<String, String> = HashMap::new();
+    let mut cats: Vec<Json> = if need_categories {
+        match store.get(Kind::Categories) {
+            Ok(Value::Array(list)) => list,
+            Ok(other) => {
+                if other.is_null() {
+                    Vec::new()
+                } else {
+                    return Ok(error_value("分类数据损坏：categories.json 根节点不是数组"));
+                }
+            }
+            Err(err) => return Ok(as_error_value(err)),
+        }
+    } else {
+        Vec::new()
+    };
+    let cats_before = cats.len();
+    for folder in folders {
+        let key = folder.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let parts = folder.get("parts").and_then(|v| v.as_array()).unwrap();
+        let mut parent_json = json!(null);
+        let mut last_cat_id = String::new();
+        for part in parts {
+            let name = part.as_str().unwrap_or("");
+            last_cat_id = match ensure_category_level(&mut cats, name, &parent_json, millis) {
+                Ok(id) => id,
+                Err(err_value) => return Ok(err_value),
+            };
+            parent_json = json!(last_cat_id);
+        }
+        mapping.insert(key.to_string(), last_cat_id);
+    }
+    let categories_created = cats.len() - cats_before;
+
+    // ---- 阶段二：书签追加（URL 去重 + '@key' 解析）----
+    let list = match store.get(Kind::Bookmarks) {
+        Ok(Value::Array(list)) => list,
+        Ok(other) => {
+            if other.is_null() {
+                Vec::new()
+            } else {
+                return Ok(error_value("书签数据损坏：bookmarks.json 根节点不是数组"));
+            }
+        }
+        Err(err) => return Ok(as_error_value(err)),
+    };
+    let mut existing: HashSet<String> = HashSet::new();
+    let mut existing_ids: HashSet<String> = HashSet::new();
+    for bm in &list {
+        if let Some(url) = bm.get("url").and_then(|v| v.as_str()) {
+            existing.insert(normalize_url_key(url));
+        }
+        if let Some(id) = bm.get("id").and_then(|v| v.as_str()) {
+            existing_ids.insert(id.to_string());
+        }
+    }
+    let mut appended: Vec<Json> = Vec::new();
+    let mut imported: u64 = 0;
+    let mut skipped: u64 = 0;
+    for item in items {
+        let url_raw = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let key = normalize_url_key(url_raw);
+        if key.is_empty() || existing.contains(&key) {
+            skipped += 1;
+            continue;
+        }
+        // 有意收紧：非 http/https 的新条目计入 skipped（见函数头注释）。
+        if !is_valid_http_url(item.get("url").unwrap_or(&NULL)) {
+            skipped += 1;
+            continue;
+        }
+        let mut entry = item.clone();
+        if let Value::Object(map) = &mut entry {
+            // '@key' 引用解析：ipc.js 的导入条目有三个分类字段同取 catId
+            // （categoryId / manualCategoryId / autoCategorySuggested），Node 端把
+            // 三处一起写成 '@key'，这里统一替换 —— 只认这三个键，不泛化到任意
+            // '@' 开头的字符串（title 里完全可以出现 "@f0"）。
+            let resolved = item
+                .get("categoryId")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.strip_prefix('@'))
+                .map(|key| mapping.get(key).cloned().unwrap_or_else(|| "cat-other".to_string()));
+            if let Some(category_id) = resolved {
+                for field in ["categoryId", "manualCategoryId", "autoCategorySuggested"] {
+                    let is_ref = map
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.starts_with('@'))
+                        .unwrap_or(false);
+                    if is_ref {
+                        map.insert(field.to_string(), json!(category_id));
+                    }
+                }
+            }
+        }
+        // id 防御：将追加条目与现有 id 冲突说明侧车 genId 失效，整批拒绝。
+        let entry_id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if existing_ids.contains(entry_id) {
+            return Ok(error_value("导入数据冲突：新条目 id 与现有书签重复"));
+        }
+        existing_ids.insert(entry_id.to_string());
+        existing.insert(key);
+        appended.push(entry);
+        imported += 1;
+    }
+
+    // ---- 阶段三：落盘（有变更才写，与 Node 版一致）----
+    if !appended.is_empty() {
+        let mut new_list = list;
+        new_list.extend(appended);
+        if let Err(err_value) = write_or_error(store, Kind::Bookmarks, Value::Array(new_list)) {
+            return Ok(err_value);
+        }
+    }
+    if categories_created > 0 {
+        if let Err(err_value) = write_or_error(store, Kind::Categories, Value::Array(cats)) {
+            return Ok(err_value);
+        }
+    }
+    drop(guard_categories);
+    drop(guard_bookmarks);
+    Ok(json!({
+        "imported": imported,
+        "skipped": skipped,
+        "parsed": items.len(),
+        "categoriesCreated": categories_created
+    }))
+}
+
+/// `io.importReplace {bookmarks, categories?, skipped?}` → `{imported, categories, skipped}`。
+///
+/// 服务 `io:importJson`（备份恢复）：**整表替换** bookmarks，categories 仅在
+/// 传入数组时替换（对齐 ipc.js:933 `Array.isArray(data.categories)`）。Node 侧
+/// 已完成「备份 JSON 结构校验 + validBookmarks 过滤（非法 URL 剔除）」，Rust 复刻
+/// 同一条防线兜底：任何非法条目 → error 而非静默写入。替换是备份恢复语义，
+/// 不做 URL 去重 —— 备份里是什么就恢复什么。
+fn host_import_replace(store: &Arc<Store>, params: &Json) -> Result<Json, String> {
+    let bookmarks = match params.get("bookmarks") {
+        Some(Value::Array(list)) => list,
+        _ => return Ok(error_value("备份数据格式无效：bookmarks 必须是数组")),
+    };
+    let categories = params.get("categories");
+    let write_categories = categories.map(|c| c.as_array().is_some()).unwrap_or(false);
+    let skipped = params.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    for item in bookmarks {
+        let url_ok = item
+            .get("url")
+            .map(is_valid_http_url)
+            .unwrap_or(false);
+        if !item.is_object() || !is_valid_id(item.get("id").unwrap_or(&NULL)) || !url_ok {
+            return Ok(error_value("备份数据无效：存在缺少合法 id 或 http/https url 的书签"));
+        }
+    }
+    if let Some(cats) = categories {
+        if cats.as_array().is_some() && !is_valid_categories(cats) {
+            return Ok(error_value("备份数据无效：categories 格式不合法"));
+        }
+    }
+    if !store.owns(Kind::Bookmarks) {
+        return Ok(error_value("书签域未由 Rust 接管，导入通道不可用"));
+    }
+
+    // 域事务锁：锁序与 Node DOMAIN_ORDER 一致（bookmarks → categories）。
+    let guard_bookmarks = match store.lock_domain(Kind::Bookmarks) {
+        Ok(g) => g,
+        Err(err) => return Ok(as_error_value(err)),
+    };
+    let guard_categories = if write_categories {
+        match store.lock_domain(Kind::Categories) {
+            Ok(g) => Some(g),
+            Err(err) => return Ok(as_error_value(err)),
+        }
+    } else {
+        None
+    };
+
+    // 校验全部通过后才写：先 categories 后 bookmarks（都在锁内，顺序无关紧要，
+    // 但任一写失败都应让另一个也失败 —— 与 Node 版「尽力而为」不同，这里是原子语义）。
+    if let Some(cats) = categories {
+        if cats.as_array().is_some() {
+            if let Err(err_value) = write_or_error(store, Kind::Categories, cats.clone()) {
+                return Ok(err_value);
+            }
+        }
+    }
+    if let Err(err_value) = write_or_error(store, Kind::Bookmarks, Value::Array(bookmarks.clone())) {
+        return Ok(err_value);
+    }
+    drop(guard_categories);
+    drop(guard_bookmarks);
+    Ok(json!({
+        "imported": bookmarks.len(),
+        "categories": categories.and_then(|c| c.as_array()).map(|a| a.len()).unwrap_or(0),
+        "skipped": skipped
+    }))
+}
+
+/// `snap.restoreCategories {mapping}` → `{restored}`。
+///
+/// 服务 `snap:restore`（ipc.js:611 + snapshot.js `restoreSnapshot`）：快照存的是
+/// `{bookmarkId: categoryId}` 映射（非完整数据），恢复 = 按 id 更新现有书签的
+/// `categoryId`。mapping 由侧车从 snapshots.json 读取并规范化（null 值兜底
+/// `'cat-other'`，缺失的 id 不动），Rust 在书签域锁内完成「读 → 改 → 写」。
+fn host_restore_categories(store: &Arc<Store>, params: &Json) -> Result<Json, String> {
+    let mapping = match params.get("mapping") {
+        Some(Value::Object(map)) => map,
+        _ => return Ok(error_value("快照数据格式无效：mapping 必须是对象")),
+    };
+    for (id, value) in mapping {
+        if !is_valid_id(&json!(id)) || !value.is_string() {
+            return Ok(error_value("快照数据格式无效：mapping 必须是 {id: categoryId}"));
+        }
+    }
+    if !store.owns(Kind::Bookmarks) {
+        return Ok(error_value("书签域未由 Rust 接管，快照恢复通道不可用"));
+    }
+    // 域事务锁跨越「读 → 改 → 写」。
+    let _guard = match store.lock_domain(Kind::Bookmarks) {
+        Ok(g) => g,
+        Err(err) => return Ok(as_error_value(err)),
+    };
+    let list = match store.get(Kind::Bookmarks) {
+        Ok(Value::Array(list)) => list,
+        Ok(other) => {
+            if other.is_null() {
+                Vec::new()
+            } else {
+                return Ok(error_value("书签数据损坏：bookmarks.json 根节点不是数组"));
+            }
+        }
+        Err(err) => return Ok(as_error_value(err)),
+    };
+    let mut restored: u64 = 0;
+    let mut out: Vec<Json> = Vec::with_capacity(list.len());
+    for mut bm in list {
+        let hit = bm
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| mapping.get(id))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if let Some(category_id) = hit {
+            if let Value::Object(map) = &mut bm {
+                map.insert("categoryId".to_string(), json!(category_id));
+            }
+            restored += 1;
+        }
+        out.push(bm);
+    }
+    if restored > 0 {
+        if let Err(err_value) = write_or_error(store, Kind::Bookmarks, Value::Array(out)) {
+            return Ok(err_value);
+        }
+    }
+    Ok(json!({ "restored": restored }))
 }
 
 /// 从 `params.kind` 解析存储域。

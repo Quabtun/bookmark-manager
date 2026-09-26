@@ -7,7 +7,7 @@ import {
   loadSettings, saveSettings,
   FILES, FAVICONS_DIR, IMAGES_DIR, DATA_DIR, DEFAULT_DATA_DIR,
   getDataDir, setDataDir, saveDataDirPreference, withDomainTx,
-  isDomainOwnedByRust, hostAvailable
+  isDomainOwnedByRust, hostAvailable, hostCall
 } from './store.js'
 import { startAutoBackup, stopAutoBackup, createBackupNow, listBackups } from './backup.js'
 import { createPreviewWindow, closePreviewWindow, listPreviewWindows, closeAllPreviewWindows, focusPreviewWindow } from './preview-windows.js'
@@ -571,6 +571,10 @@ export function registerIpc() {
   // ---- 自动分类 ----
   safeHandle('classify:suggest', async (_e, bookmark) => suggestCategory(bookmark))
   safeHandle('classify:suggestBatch', async (_e, bookmarks) => suggestBatch(bookmarks))
+  // 批 2 注：本通道**无需**迁入 Rust 复合通道 —— 它写的是前端传来的**完整列表**
+  // （整域替换语义），saveBookmarks → hostWrite → store.write 已在 Rust 域锁内落盘
+  // （cmds.rs store_write），不存在「读-改-写跨锁」窗口。快照创建写的是
+  // snapshots.json，不在 Rust 三域内，与 Rust 无竞争。
   safeHandleTx('classify:apply', 'bookmarks', async (_e, bookmarks, opts) => {
     // 先自动存快照（名称含时间戳，方便区分）
     if (!Array.isArray(bookmarks)) {
@@ -609,10 +613,23 @@ export function registerIpc() {
     return snap
   })
   safeHandleTx('snap:restore', 'bookmarks', async (_e, snapshotId) => {
-    const list = loadBookmarks()
     const snaps = listSnapshots()
     const snap = snaps.find(s => s.id === snapshotId)
     console.log('[snap:restore] 恢复快照:', snap?.name, '(' + snapshotId + ')')
+    // 批 2：书签域已接管时，「读当前列表 → 按 mapping 改 categoryId → 写回」整体
+    // 移入 Rust 域锁（snap.restoreCategories）—— 若仍走 Node 读-改-写再经 hostWrite
+    // 落盘，会与 Rust 侧复合操作并发互相覆盖（qa_e2e::t05b_host_path_fork_is_real）。
+    // 这里只保留无并发风险的只读部分：从 snapshots.json 取 mapping 并按
+    // restoreSnapshot 的语义规范化（值 falsy → 'cat-other'；缺失的 id 不动）。
+    if (hostAvailable() && isDomainOwnedByRust('bookmarks')) {
+      if (!snap) return { restored: 0 }
+      const mapping = {}
+      for (const [id, v] of Object.entries(snap.mapping || {})) {
+        mapping[id] = v || 'cat-other'
+      }
+      return await hostCall('snap.restoreCategories', { mapping })
+    }
+    const list = loadBookmarks()
     const { bookmarks, restored } = restoreSnapshot(list, snapshotId)
     await saveBookmarks(bookmarks)
     console.log('[snap:restore] 已恢复', restored, '个书签')
@@ -672,19 +689,61 @@ export function registerIpc() {
       return { error: '无效的浏览器书签路径，仅允许系统检测到的浏览器书签文件' }
     }
     const parsed = parseBrowserBookmarks(browserPath)
+    // 批 2：两域都已接管时，「读列表/分类 → 去重 → 建分类 → 追加 → 双写」整体
+    // 移入 Rust 域锁（io.importBatch），根治与 Rust 复合操作的并发分叉。
+    // 这里只做无并发风险的候选构造：folder 路径拆成层级（' / ' 分隔，
+    // 与 ensureCategoryForFolder 的切分一致），categoryId 用 '@key' 引用，
+    // 由 Rust 在权威数据上逐级复用/创建分类后统一解析。
+    // 注意 suggestCategory 只对无 folder 的条目调用（旧路径里 folder 命中
+    // ensureCategoryForFolder 后不会再走 suggestCategory）。
+    if (hostAvailable() && isDomainOwnedByRust('bookmarks') && isDomainOwnedByRust('categories')) {
+      const folderKeys = new Map()
+      const folders = []
+      const items = parsed.map((p) => {
+        let catRef
+        if (p.folder) {
+          let key = folderKeys.get(p.folder)
+          if (!key) {
+            key = 'f' + folders.length
+            folderKeys.set(p.folder, key)
+            folders.push({ key, parts: p.folder.split(' / ') })
+          }
+          catRef = '@' + key
+        } else {
+          catRef = suggestCategory({ url: p.url, title: p.title })
+        }
+        return {
+          id: genId('bm'),
+          url: p.url,
+          title: p.title,
+          description: '',
+          categoryId: catRef,
+          manualCategoryId: catRef,
+          manualSet: false,
+          autoCategorySuggested: catRef,
+          tags: [], notes: '',
+          favicon: null, previewHash: null,
+          status: 'unknown', statusCheckedAt: null, geo: null,
+          createdAt: Date.now(),
+          addedAt: p.addedAt || Date.now(),
+          ...BM_DEFAULTS
+        }
+      })
+      return await hostCall('io.importBatch', { folders, items })
+    }
     const list = loadBookmarks()
     const cats = loadCategories()
     const existing = new Set(list.map((b) => b.url.toLowerCase().trim()))
     let added = 0, skipped = 0
     const batchSize = 50
-    
+
     for (let i = 0; i < parsed.length; i += batchSize) {
       const batch = parsed.slice(i, i + batchSize)
       for (const p of batch) {
         const normalizedUrl = (p.url || '').toLowerCase().trim()
         if (!normalizedUrl || existing.has(normalizedUrl)) { skipped++; continue }
         existing.add(normalizedUrl)
-        
+
         // 优先使用文件夹路径作为分类
         let catId = 'cat-other'
         if (p.folder) {
@@ -753,6 +812,31 @@ export function registerIpc() {
     const parsed = parseBookmarksHtml(html)
     if (parsed.length === 0) return { imported: 0, parsed: 0, error: '该文件中未找到有效书签链接，请确认是浏览器导出的书签 HTML 文件' }
 
+    // 批 2：书签域已接管时，「读列表 → 去重 → 追加 → 写回」整体移入 Rust 域锁
+    // （io.importBatch），这里只做无并发风险的候选构造。
+    if (hostAvailable() && isDomainOwnedByRust('bookmarks')) {
+      const items = parsed.map((p) => {
+        const suggested = suggestCategory({ url: p.url, title: p.title })
+        return {
+          id: genId('bm'),
+          url: p.url,
+          title: p.title,
+          description: '',
+          categoryId: suggested,
+          manualCategoryId: suggested,
+          manualSet: false,
+          autoCategorySuggested: suggested,
+          tags: [], notes: '',
+          favicon: null, previewHash: null,
+          status: 'unknown', statusCheckedAt: null, geo: null, whois: null,
+          createdAt: Date.now(),
+          addedAt: p.addedAt || Date.now(),
+          ...BM_DEFAULTS
+        }
+      })
+      return await hostCall('io.importBatch', { items })
+    }
+
     const list = loadBookmarks()
     const existing = new Set(list.map((b) => b.url.toLowerCase().trim()))
     let added = 0, skipped = 0
@@ -805,6 +889,32 @@ export function registerIpc() {
 
     const { bookmarks: parsed } = parseCsv(csvText)
     if (parsed.length === 0) return { imported: 0, parsed: 0, error: '该 CSV 中未找到有效书签（需包含 url/link/href 列）' }
+
+    // 批 2：书签域已接管时，「读列表 → 去重 → 追加 → 写回」整体移入 Rust 域锁
+    // （io.importBatch），这里只做无并发风险的候选构造。
+    if (hostAvailable() && isDomainOwnedByRust('bookmarks')) {
+      const items = parsed.map((p) => {
+        const suggested = suggestCategory({ url: p.url, title: p.title })
+        return {
+          id: genId('bm'),
+          url: p.url,
+          title: p.title,
+          description: p.description || '',
+          categoryId: suggested,
+          manualCategoryId: suggested,
+          manualSet: false,
+          autoCategorySuggested: suggested,
+          tags: p.tags || [],
+          notes: '',
+          favicon: null, previewHash: null,
+          status: 'unknown', statusCheckedAt: null, geo: null, whois: null,
+          createdAt: Date.now(),
+          addedAt: Date.now(),
+          ...BM_DEFAULTS
+        }
+      })
+      return await hostCall('io.importBatch', { items })
+    }
 
     const list = loadBookmarks()
     const existing = new Set(list.map((b) => b.url.toLowerCase().trim()))
@@ -929,6 +1039,19 @@ export function registerIpc() {
       return { imported: 0, skipped, error: '备份中没有可导入的 http/https 书签' }
     }
 
+    // 批 2：整表替换也移入 Rust 域锁（io.importReplace，双域原子语义 —— 比
+    // 旧路径「saveBookmarks 与 saveCategories 两个独立写」更强）。备份带
+    // categories 数组时要求两域都已接管，否则整体走旧路径，避免半接管状态下
+    // bookmarks 走 Rust、categories 走 Node 的中间态。
+    if (hostAvailable() && isDomainOwnedByRust('bookmarks') &&
+        (!Array.isArray(data.categories) || isDomainOwnedByRust('categories'))) {
+      return await hostCall('io.importReplace', {
+        bookmarks: validBookmarks,
+        categories: Array.isArray(data.categories) ? data.categories : undefined,
+        skipped
+      })
+    }
+
     await saveBookmarks(validBookmarks)
     if (Array.isArray(data.categories)) await saveCategories(data.categories)
     return { imported: validBookmarks.length, categories: (data.categories || []).length, skipped }
@@ -977,6 +1100,32 @@ export function registerIpc() {
 
     const { bookmarks: parsed } = parsePocketCsv(text)
     if (parsed.length === 0) return { imported: 0, parsed: 0, error: '未在 CSV 中找到有效书签，请确认列包含 title 和 url' }
+
+    // 批 2：书签域已接管时，「读列表 → 去重 → 追加 → 写回」整体移入 Rust 域锁
+    // （io.importBatch），这里只做无并发风险的候选构造。
+    if (hostAvailable() && isDomainOwnedByRust('bookmarks')) {
+      const items = parsed.map((p) => {
+        const suggested = suggestCategory({ url: p.url, title: p.title })
+        return {
+          id: genId('bm'),
+          url: p.url,
+          title: p.title,
+          description: p.description || '',
+          categoryId: suggested,
+          manualCategoryId: suggested,
+          manualSet: false,
+          autoCategorySuggested: suggested,
+          tags: p.tags || [],
+          notes: '',
+          favicon: null, previewHash: null,
+          status: 'unknown', statusCheckedAt: null, geo: null, whois: null,
+          createdAt: Date.now(),
+          addedAt: Date.now(),
+          ...BM_DEFAULTS
+        }
+      })
+      return await hostCall('io.importBatch', { items })
+    }
 
     const list = loadBookmarks()
     const existing = new Set(list.map((b) => b.url.toLowerCase().trim()))

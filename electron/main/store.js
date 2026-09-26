@@ -106,6 +106,26 @@ async function hostWrite(kind, data) {
   return false
 }
 
+/**
+ * 通用宿主反向 RPC（批 2）。
+ *
+ * hostWrite 只覆盖「整域替换」一种形态；导入/快照恢复的复合操作
+ * （去重 → 建分类 → 追加 / 整表替换 / 按 mapping 改 categoryId）必须整体
+ * 在 Rust 域锁内完成，否则「Node 读镜像 → 改 → Rust 写」与 Rust 侧并发写
+ * 互相覆盖（见 qa_e2e::t05b_host_path_fork_is_real）。侧车据此调用
+ * `io.importBatch` / `io.importReplace` / `snap.restoreCategories` 三个方法
+ * （cmds.rs handle_host），由调用方保证「域已接管」——未接管时走各自的
+ * 旧路径（Node 域锁自洽），不经过本函数。
+ *
+ * @param {string} method cmds.rs handle_host 分发表里的方法名
+ * @param {object} params
+ * @returns {Promise<any>} Rust 的返回值（业务失败是 {error}，与 IPC 语义一致）
+ */
+export async function hostCall(method, params) {
+  if (!hostAvailable()) throw new Error('宿主反向 RPC 不可用（非侧车环境）')
+  return globalThis.__BM_HOST__(method, params)
+}
+
 // ---- 域级事务锁 ----
 //
 // saveXxx() 改成 async 后，「loadXxx() → mutate → await saveXxx()」这个读-改-写序列里
