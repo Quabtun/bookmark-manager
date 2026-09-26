@@ -76,9 +76,12 @@ pub struct DomainFlags {
 }
 
 impl DomainFlags {
-    /// 从环境变量 `BM_RUST_DOMAINS` 解析；未设置时等同 `none`。
+    /// 从环境变量 `BM_RUST_DOMAINS` 解析；未设置时等同 `all`（全部接管）。
+    ///
+    /// **T05-c 起默认值为 `all`**：三个存储域的写盘权默认全归 Rust。
+    /// 设为 `none` / `off` / `false` / `0` / 空串可退回阶段一行为（侧车写盘）。
     pub fn from_env() -> Self {
-        let raw = std::env::var(ENV_RUST_DOMAINS).unwrap_or_else(|_| "none".to_string());
+        let raw = std::env::var(ENV_RUST_DOMAINS).unwrap_or_else(|_| "all".to_string());
         Self::from_spec(&raw)
     }
 

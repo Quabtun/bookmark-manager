@@ -20,6 +20,10 @@ mod bridge;
 mod cmds;
 #[cfg(test)]
 mod qa_e2e;
+// T05-c 端到端：默认开关翻到 all 后的全通道对照、真实数据副本无损往返、
+// all/none 终态等价、以及 none 回滚通道可用性。用 --ignored 跑（需真实 Node 宿主）。
+#[cfg(test)]
+mod qa_t05c;
 mod jsonio;
 mod models;
 mod paths;

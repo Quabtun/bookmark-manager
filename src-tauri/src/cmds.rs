@@ -355,14 +355,6 @@ fn bm_save(store: &Arc<Store>, args: &[Json]) -> Result<Json, String> {
         Some(items) if items.len() <= 10_000 => items,
         _ => return Ok(error_value("书签数据格式无效")),
     };
-    let valid = items.iter().all(|item| {
-        item.is_object()
-            && is_valid_id(item.get("id").unwrap_or(&NULL))
-            && is_valid_http_url(item.get("url").unwrap_or(&NULL))
-    });
-    if !valid {
-        return Ok(error_value("书签数据格式无效"));
-    }
     let current = match read_json_or_error(store, Kind::Bookmarks) {
         Ok(value) => value,
         Err(err_value) => return Ok(err_value),
@@ -374,6 +366,29 @@ fn bm_save(store: &Arc<Store>, args: &[Json]) -> Result<Json, String> {
         if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
             existing_by_id.insert(id.to_string(), item);
         }
+    }
+    // URL 校验只针对**新增**条目，已存在的条目不再校验 —— 必须与 ipc.js:127 逐字一致。
+    //
+    // 为什么要放宽：bm:save 是「把已有的列表存回去」，威胁模型不是防用户输入
+    //（那条由 bm:add / bm:update 的 is_valid_http_url 拦着）。而浏览器导入进来的
+    // 书签小工具（javascript:）会让整批 all() 失败 → 不写盘 → 调用方 persistAll()
+    // 又不看返回值 → 批量校验的结果一直存不进去，用户只看到「校验完成 ✅」。
+    // 已存在的条目本来就在磁盘上，放行它不引入新的攻击面。
+    let valid = items.iter().all(|item| {
+        if !item.is_object() {
+            return false;
+        }
+        let id = item.get("id").unwrap_or(&NULL);
+        if !is_valid_id(id) {
+            return false;
+        }
+        match id.as_str() {
+            Some(id) if existing_by_id.contains_key(id) => true,
+            _ => is_valid_http_url(item.get("url").unwrap_or(&NULL)),
+        }
+    });
+    if !valid {
+        return Ok(error_value("书签数据格式无效"));
     }
     let mut merged: Vec<Json> = Vec::with_capacity(items.len());
     for bookmark in items {
@@ -2663,24 +2678,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 默认开关不得被本批次改动：未设 `BM_RUST_DOMAINS` 时必须是 `none`。
+    /// 默认开关自 T05-c 起是 `all`：未设 `BM_RUST_DOMAINS` 时 Rust 接管三域写盘权。
     ///
-    /// 一旦默认翻转，14 个通道会立刻从 Node 切到 Rust 执行 —— 这是阶段二最危险的
-    /// 一把开关，任何批次都不许顺手改它。
+    /// 这是阶段二最危险的一把开关 —— 它改变线上默认行为（14 个通道从 Node 切到
+    /// Rust 执行）。本用例是这次翻转的登记闸门：一旦有人把它悄悄拨回 `none`，
+    /// 这里必须立刻转红。
+    ///
+    /// 同时锁定回滚能力：显式 `BM_RUST_DOMAINS=none` 必须仍能退回无人接管，
+    /// 否则「先翻后修」就成了单向门。
     #[test]
-    fn t05b_default_switch_is_still_none() {
+    fn t05c_default_switch_is_all() {
         let _guard = crate::models::test_env_lock();
         let previous = std::env::var(crate::models::ENV_RUST_DOMAINS).ok();
+
+        // 1) 未设环境变量 → 默认必须是 all，三域全接管
         std::env::remove_var(crate::models::ENV_RUST_DOMAINS);
         let flags = DomainFlags::from_env();
-        std::env::remove_var(crate::models::ENV_RUST_DOMAINS);
-        assert!(
-            flags.is_none(),
-            "默认开关必须是 none（无人接管），实际 raw={:?} owned={:?}",
-            flags.raw(),
+        assert_eq!(flags.raw(), "all", "默认开关解析源必须是 all，实际 raw={:?}", flags.raw());
+        assert!(!flags.is_none(), "默认不得是无人接管");
+        let expected: Vec<String> =
+            Kind::ALL.iter().map(|k| k.as_str().to_string()).collect();
+        let mut expected_sorted = expected.clone();
+        expected_sorted.sort();
+        assert_eq!(
+            flags.list(),
+            expected_sorted,
+            "默认必须接管全部三域（bookmarks/categories/settings），实际 {:?}",
             flags.list()
         );
-        assert_eq!(flags.list(), Vec::<String>::new(), "默认不得接管任何域");
+        for kind in Kind::ALL {
+            assert!(
+                flags.owns(kind),
+                "默认必须接管 {} 域",
+                kind.as_str()
+            );
+        }
+        // 透传给侧车的清单必须与 Rust 侧判定同源
+        assert_eq!(flags.spec(), "bookmarks,categories,settings", "spec 必须是三域清单");
+
+        // 2) 显式 none 仍可回滚（应急手段必须活著）
+        std::env::set_var(crate::models::ENV_RUST_DOMAINS, "none");
+        let rolled_back = DomainFlags::from_env();
+        assert!(rolled_back.is_none(), "显式 none 必须能退回无人接管");
+        assert_eq!(rolled_back.list(), Vec::<String>::new(), "显式 none 不得接管任何域");
+
+        // 3) 还原现场
+        std::env::remove_var(crate::models::ENV_RUST_DOMAINS);
         if let Some(value) = previous {
             std::env::set_var(crate::models::ENV_RUST_DOMAINS, value);
         }

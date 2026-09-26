@@ -125,11 +125,26 @@ export function registerIpc() {
   // ---- 书签 ----
   safeHandle('bm:list', async () => loadBookmarks())
   safeHandleTx('bm:save', 'bookmarks', async (_e, list) => {
-    if (!Array.isArray(list) || list.length > 10000 || !list.every((bookmark) => bookmark && typeof bookmark === 'object' && isValidId(bookmark.id) && isValidHttpUrl(bookmark.url))) {
+    if (!Array.isArray(list) || list.length > 10000) {
       return { error: '书签数据格式无效' }
     }
     const current = loadBookmarks()
     const currentById = new Map(current.map((bookmark) => [bookmark.id, bookmark]))
+    // URL 校验只针对**新增**条目，已存在的条目不再校验 —— 见下方「为什么要放宽」。
+    //
+    // 为什么要放宽：bm:save 是「把已有的列表存回去」，威胁模型不是防用户输入
+    //（那条由 bm:add / bm:update 的 isValidHttpUrl 拦着）。而浏览器导入进来的
+    // 书签小工具（javascript:）会让整批 every() 失败 → 不写盘 → 调用方 persistAll()
+    // 又不看返回值 → 批量校验的结果一直存不进去，用户只看到「校验完成 ✅」。
+    // 已存在的条目本来就在磁盘上，放行它不引入新的攻击面。
+    const valid = list.every((bookmark) =>
+      bookmark && typeof bookmark === 'object' &&
+      isValidId(bookmark.id) &&
+      (currentById.has(bookmark.id) || isValidHttpUrl(bookmark.url))
+    )
+    if (!valid) {
+      return { error: '书签数据格式无效' }
+    }
     const serverFields = ['favicon', 'screenshot', 'previewHash', 'geo', 'whois']
     const merged = list.map((bookmark) => {
       const existing = currentById.get(bookmark?.id)
