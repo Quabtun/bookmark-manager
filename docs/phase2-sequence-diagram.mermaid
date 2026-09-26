@@ -1,0 +1,84 @@
+%% 阶段二：数据层 Rust 化 —— 调用流程时序图
+%% 来源：docs/PHASE2_DESIGN.md §7
+%% 四段流程：7.1 前端读 / 7.2 前端写+后台富化 / 7.3 Node 未迁移通道共存 / 7.4 启动交接
+
+sequenceDiagram
+    autonumber
+    participant FE as Vue 前端
+    participant TA as tauriApi.js
+    participant RS as Rust cmds::dispatch
+    participant ST as Rust Store
+    participant IO as jsonio / 磁盘
+    participant SC as Node 侧车
+
+    Note over FE,SC: ===== 7.1 前端读：bm:list（Rust 原生）=====
+    FE->>TA: window.api.invoke('bm:list')
+    TA->>RS: invoke('bm_call', {channel:'bm:list', args:[]})
+    RS->>RS: dispatch 查表
+    alt 命中 Rust 原生（域已接管）
+        RS->>ST: store.get(Bookmarks)
+        alt 缓存命中
+            ST-->>RS: 缓存 Json（克隆）
+        else 缓存未命中
+            ST->>IO: read_json(bookmarks.json, [])
+            IO-->>ST: Json
+            ST->>ST: normalize + 写缓存
+            ST-->>RS: Json
+        end
+        RS-->>TA: Ok(Array)
+    else 未命中
+        RS->>SC: call_sidecar('bm:list', [])
+        SC-->>RS: {ok, result}
+        RS-->>TA: 原样返回
+    end
+    TA-->>FE: Array
+
+    Note over FE,SC: ===== 7.2 前端写：bm:add + 后台富化 =====
+    FE->>TA: invoke('bm:add', {url, title, ...})
+    TA->>RS: bm_call('bm:add', [input])
+    RS->>RS: isValidHttpUrl(input.url) → 否则返回 {error}
+    RS->>RS: 生成 id bm-<ms>-<rand>，填默认值
+    RS->>ST: get(Bookmarks) → push → set(Bookmarks)
+    ST->>IO: write_json 原子写（tmp + fsync + rename）
+    IO-->>ST: ok
+    ST->>ST: 更新内存缓存
+    RS-->>TA: Ok(Bookmark)
+    TA-->>FE: Bookmark
+    Note over RS,SC: 后台富化（tauri::async_runtime::spawn，不阻塞返回）
+    RS->>SC: call_sidecar('favicon:fetch', [url])
+    SC-->>RS: "ffcb2117bb18a9e8.png"
+    RS->>ST: patch(Bookmarks, id, {favicon})
+    ST->>IO: 原子写
+    RS->>FE: emit 'bm:event' {channel:'bm:favicon-updated'}
+    RS->>SC: call_sidecar('screenshot:capture', [url])
+    SC-->>RS: {ok:true, file}
+    RS->>ST: patch(Bookmarks, id, {screenshot})
+    RS->>FE: emit 'bm:event' {channel:'bm:screenshot-updated'}
+
+    Note over FE,SC: ===== 7.3 共存：Node 未迁移通道写（io:importHtml）=====
+    FE->>RS: bm_call('io:importHtml', [])
+    RS->>RS: dispatch 未命中（io:* 未迁移）
+    RS->>SC: {type:'req', id, channel:'io:importHtml'}
+    SC->>SC: loadBookmarks() —— fs 只读镜像（INV-3）
+    SC->>SC: 解析 HTML / 去重 / 合并（业务语义零改动）
+    SC->>SC: await saveBookmarks(list) —— 双模 store.js
+    alt Tauri 且域已交接
+        SC->>RS: {type:'host', id, method:'store.write', params:{kind,data}}
+        RS->>RS: handle_host_frame 前缀匹配 → 就地应答（不经前端）
+        RS->>IO: write_json 原子写
+        RS->>RS: 更新内存缓存
+        RS-->>SC: {type:'host-result', id, result:{owned:true, ok:true}}
+    else Electron 或未交接
+        SC->>IO: writeFileAtomic（原逻辑）
+    end
+    SC-->>RS: {id, ok:true, result:{imported, parsed, skipped}}
+    RS-->>FE: 原样返回
+
+    Note over FE,SC: ===== 7.4 启动与交接时序 =====
+    RS->>RS: 读 BM_RUST_DOMAINS（开发期默认 none，T05 后改 all）
+    RS->>IO: DataPaths::resolve() 读 default 目录 settings.json 的 dataDir
+    RS->>ST: Store::new(paths, flags)
+    RS->>SC: Command::new(node).env('BM_PORT').env('BM_RUST_DOMAINS', 同一个值)
+    Note over RS,SC: INV-4：交接范围同源，双方不可能各说各话
+    SC->>RS: TCP 连回 + {type:'ready', channels:[110]}
+    RS->>ST: 预热三域缓存（owned 域）

@@ -24,3 +24,6 @@ release6/
 .env
 .env.*
 *.tmp
+
+# Vite / Vitest 加载配置时产生的临时文件
+*.timestamp-*.mjs

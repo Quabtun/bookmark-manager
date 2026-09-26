@@ -1,0 +1,97 @@
+%% 阶段二：数据层 Rust 化 —— 类图
+%% 来源：docs/PHASE2_DESIGN.md §6.1
+%% 类型缩写：CacheMap = HashMap<Kind, Json>
+%%          SharedConn = Arc<Mutex<TcpStream>>
+%%          ResolverMap = Arc<Mutex<HashMap<u64, Resolver>>>
+%%          Patched = Option<Json>   Outcome = Result<Json, String>
+classDiagram
+    class Kind {
+        <<enumeration>>
+        Bookmarks
+        Categories
+        Settings
+        +file_name() str
+        +from_domain(s) Option~Kind~
+    }
+
+    class DomainFlags {
+        -HashSet~String~ owned
+        +from_env() DomainFlags
+        +owns(k) bool
+        +list() Vec~String~
+        +is_none() bool
+    }
+
+    class DataPaths {
+        -PathBuf default_dir
+        -PathBuf current_dir
+        +resolve() Result~DataPaths~
+        +current() PathBuf
+        +default() PathBuf
+        +file(k) PathBuf
+        +set_current(p) Result~()~
+        +reset()
+        +ensure_dirs() Result~()~
+    }
+
+    class JsonIo {
+        <<module>>
+        +read_json(path, fallback) Json
+        +write_json(path, data) Result~()~
+        -write_file_atomic(path, text) Result~()~
+    }
+
+    class Store {
+        -Mutex~DataPaths~ paths
+        -Mutex~CacheMap~ cache
+        -DomainFlags flags
+        +new(flags) Result~Store~
+        +owns(k) bool
+        +get(k) Result~Json~
+        +set(k, data) Result~()~
+        +patch(k, id, patch) Result~Patched~
+        +set_data_dir(p) Result~PathBuf~
+        +data_dir() PathBuf
+        -normalize(k, raw) Json
+    }
+
+    class Bridge {
+        +Arc~SharedConn~ conn
+        +Arc~ResolverMap~ req
+        +Arc~ResolverMap~ host
+        +AtomicU64 seq
+        +Arc~Store~ store
+        +Arc~DomainFlags~ flags
+        +AppHandle app
+        +call_sidecar(channel, args) Result~Json~
+        +reply_host(id, result, error)
+        +host_invoke(id, method, params) Option~Json~
+    }
+
+    class Cmds {
+        <<module>>
+        +dispatch(app, bridge, store, channel, args) Option~Outcome~
+        +host_store_read(p) Json
+        +host_store_write(p) Json
+        +host_store_patch(p) Json
+        +host_set_data_dir(p) Json
+    }
+
+    class BmError {
+        <<enumeration>>
+        NotOwned
+        InvalidArg
+        Io
+        +to_value() Json
+    }
+
+    Store *-- DataPaths : owns
+    Store *-- DomainFlags : owns
+    Store ..> JsonIo : uses
+    Store ..> Kind : keys by
+    Store ..> BmError : returns
+    Bridge *-- Store : holds Arc
+    Bridge *-- DomainFlags : holds Arc
+    Cmds ..> Store : reads/writes
+    Cmds ..> Bridge : calls sidecar
+    Cmds ..> BmError : maps to {error}

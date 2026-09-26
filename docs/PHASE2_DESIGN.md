@@ -465,7 +465,7 @@ sequenceDiagram
     participant SC as Node 侧车
 
     M->>L: run()
-    L->>L: 读 BM_RUST_DOMAINS（默认 none，T05 后改 all）
+    L->>L: 读 BM_RUST_DOMAINS（T05-c 起默认 all，未接管域才转发）
     L->>P: DataPaths::resolve()
     P->>P: APPDATA/bookmark-manager（或 BM_USER_DATA）
     P->>P: 读 default 目录下 settings.json 的 dataDir 覆盖
@@ -543,9 +543,9 @@ sequenceDiagram
 ### T05 — 写通道直连 Rust + 一致性验收与开关收敛 【P0】
 
 - **目标**：把 §6.4 的 12 个写通道搬到 Rust；交付自动验收脚本；把默认域开关从 `none` 切成 `all`。
-- **现状（重要）**：**通道已搬完 11 个，默认开关仍是 `none`，翻转尚未执行。**
-  T05 拆成三拨：T05-a（8 个纯写）/ T05-b（3 个富化通道）已完成；**T05-c「默认开关 `none` → `all`」未执行**，
-  且不在通道搬运的同一动作里做 —— 翻转会改变线上默认行为，必须先拿到 QA 对 T05-b 的验收结论，
+- **现状（重要）**：**通道已搬完 11 个，默认开关已于 T05-c 从 `none` 翻到 `all`。**
+  三域（bookmarks / categories / settings）写盘权默认全归 Rust；设 `BM_RUST_DOMAINS=none`
+  仍可整体退回侧车写盘，**这条回滚路径由 `cmds::tests::t05c_default_switch_is_all` 断言保活**。
   以及「翻转后仍留在 Node 侧的批量读-改-写（`io:import*` / 快照恢复）会不会与 Rust 原生通道互相覆盖」的清单并定夺。
   因此本节「目标」里的第三项（切 `all`）**当前是未完成项**，不要照着它理解现状。
 - **涉及文件**
