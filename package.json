@@ -13,7 +13,7 @@
     "dev": "vite --mode tauri",
     "build:tauri-fe": "vite build --mode tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build --locked",
+    "tauri:build": "tauri build -- --locked",
     "pretauri:dev": "node scripts/guard-source.mjs",
     "pretauri:build": "node scripts/guard-source.mjs",
     "predev": "node scripts/guard-source.mjs",
