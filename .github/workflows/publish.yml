@@ -8,13 +8,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # 发布回当前仓库的 Releases，需要写权限（GITHUB_TOKEN 即可，无需额外 PAT）
+  contents: write
 
 jobs:
   build-and-publish:
     runs-on: windows-latest
     steps:
-      - name: Checkout private source
+      - name: Checkout source
         uses: actions/checkout@v4
 
       - name: Set up Node.js
@@ -59,11 +60,10 @@ jobs:
       - name: Build Tauri installer
         run: npm run tauri:build
 
-      - name: Publish files to public repository
+      - name: Publish files to this repository's Releases
         uses: softprops/action-gh-release@v2
         with:
-          repository: Quabtun/bookmark-manager-releases
-          token: ${{ secrets.RELEASES_REPO_TOKEN }}
+          # 不再指定独立发布仓：直接发布到当前（原）仓库
           tag_name: ${{ github.ref_name }}
           name: Bookmark Manager ${{ github.ref_name }}
           generate_release_notes: false
