@@ -24,7 +24,8 @@ export function useDedupe() {
   async function removeDuplicates() {
     const groups = new Map()
     for (const b of bm.bookmarks) {
-      if (b.recycled) continue
+      // 与 workbench.js 的活跃集合保持一致：回收站与归档不参与去重
+      if (b.recycled || b.archived) continue
       const key = normalize(b.url)
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(b)

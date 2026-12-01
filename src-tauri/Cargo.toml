@@ -6,7 +6,7 @@ authors = ["Quabtun"]
 license = "MIT"
 repository = "https://github.com/Quabtun/bookmark-manager.git"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.88.0"
 
 [lib]
 name = "bookmark_manager_lib"
@@ -20,24 +20,59 @@ tauri-build = { version = "2", features = [] }
 indexmap = { version = "1", features = ["std"] }
 
 [dependencies]
-tauri = { version = "2", features = ["devtools"] }
-# 同上：正常依赖图里的 tauri-utils/schemars 同样需要
-indexmap = { version = "1", features = ["std"] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
-# URL 解析必须用真正的 WHATWG 实现，与前端 `new URL()` 同源：
-# 手写「前缀 + 扫空白」判定会把带空格/制表符的合法 URL 全部拒掉
-# （"https://example.com/my file.pdf"、"?q=a b" 等浏览器导出的书签里很常见），
-# 一旦误拒，bm:save 会对整批数据返回 {error} —— 用户一条都存不进去。
-# url 2.5.8 本就是 tauri 依赖树里的传递依赖（Cargo.lock 已存在且已编译），
-# 声明为直接依赖不会引入新的编译单元。
+tokio = { version = "1", features = ["sync", "rt", "time", "net"] }
+# URL 解析必须用真正的 WHATWG 实现，与前端 `new URL()` 同源。
 url = "2"
+
+# 单一持久化核心：SQLite 3（bundled，自带 amalgamation 与 FTS5/JSON1/RTREE）。
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# 网络能力（校验 / favicon / GeoIP 在线兜底 / 更新检查）。
+# native-tls 在 Windows 上走 SChannel，不引入 OpenSSL/aws-lc 的本地编译链。
+reqwest = { version = "0.13", default-features = false, features = [
+    "native-tls",
+    "json",
+    "charset",
+    "gzip",
+    "deflate",
+    "brotli",
+    "socks",
+] }
+
+# 中文拼音首字母：用 GBK 编码区间推导，避免引入庞大的拼音词库。
+encoding_rs = "0.8"
+
+# 凭证/ Cookie 加密落盘：Windows 走 DPAPI，其它平台走 AES-256-GCM + 本机密钥文件。
+base64 = "0.22"
+sha2 = "0.10"
+aes-gcm = "0.10"
+
+# 加密归档：PBKDF2-HMAC-SHA256 派生密钥 + AES-256-GCM 加密。
+pbkdf2 = "0.12"
+getrandom = "0.2"
+
+# 二维码：纯 Rust 编码，生成 SVG data URL 供前端直接展示。
+qrcode = "0.14"
+
+# 用系统默认浏览器 / 文件管理器打开目标，避免手写 cmd start 的转义坑。
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
 
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
 strip = true

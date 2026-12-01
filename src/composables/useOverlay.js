@@ -69,6 +69,20 @@ function closeAll() {
   stack.value = stack.value.filter((item) => item.closable !== false)
 }
 
+/**
+ * 动态切换某个浮层的可关闭性。
+ * 导入向导等长任务在 busy 期间必须禁止 Esc / 遮罩关闭。
+ * @param {number} id
+ * @param {boolean} closable
+ */
+function setClosable(id, closable) {
+  if (!id) return
+  const next = stack.value.map((item) =>
+    item.id === id ? { ...item, closable: closable !== false } : item
+  )
+  stack.value = next
+}
+
 export function useOverlay() {
-  return { stack, top, open, close, closeTop, closeByName, isOpen, closeAll }
+  return { stack, top, open, close, closeTop, closeByName, isOpen, closeAll, setClosable }
 }

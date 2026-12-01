@@ -1,175 +1,95 @@
 import { defineStore } from 'pinia'
-import { ref, reactive, computed, watch } from 'vue'
-import { useSettingsStore } from './settings.js'
-import { useCategoriesStore } from './categories.js'
-import { useViewStateStore } from './viewState.js'
-import {
-  DEFAULT_SORT_ORDER,
-  SORT_FIELDS,
-  STATUS_ORDER,
-  computePane,
-  defaultPaneState,
-  pageInfo,
-  pageSlice
-} from '../utils/paneFilter.js'
+import { ref, computed } from 'vue'
+
+const BOOT_CACHE_KEY = 'bm.bootstrap.v1'
+const BOOT_CACHE_LIMIT = 60
+const BOOT_CACHE_TTL = 7 * 24 * 60 * 60 * 1000
+
+/** 清除所有明文启动缓存（锁屏/保险箱上锁时立即调用）。 */
+export function clearBootCaches() {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.removeItem(BOOT_CACHE_KEY)
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    localStorage.removeItem('bm.categories.bootstrap.v1')
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 锁屏开启或保险箱上锁时，禁止任何明文书签进入 localStorage。 */
+function bootstrapBlocked() {
+  if (typeof window === 'undefined') return false
+  if (window.__BM_LOCK_ACTIVE__ === true || window.__BM_VAULT_LOCKED__ === true) {
+    return true
+  }
+  try {
+    return localStorage.getItem('bm.bootstrap.block') === '1'
+  } catch {
+    return false
+  }
+}
+
+/** 读取上次成功启动时缓存的首页 60 条（仅 Tauri 环境使用）。 */
+function readBootstrap() {
+  if (typeof localStorage === 'undefined') return []
+  if (bootstrapBlocked()) {
+    clearBootCaches()
+    return []
+  }
+  try {
+    const raw = localStorage.getItem(BOOT_CACHE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!parsed || !Array.isArray(parsed.items)) return []
+    if (Date.now() - Number(parsed.at || 0) > BOOT_CACHE_TTL) return []
+    return parsed.items
+  } catch {
+    return []
+  }
+}
+
+/** 缓存首页 60 条，供下次冷启动在 IPC 返回前直接渲染。 */
+function writeBootstrap(items) {
+  if (typeof localStorage === 'undefined' || !Array.isArray(items)) return
+  if (bootstrapBlocked()) {
+    clearBootCaches()
+    return
+  }
+  try {
+    if (items.length === 0) {
+      // 数据库已空：必须清掉旧缓存，否则下次启动会闪出已删除的书签
+      localStorage.removeItem(BOOT_CACHE_KEY)
+      return
+    }
+    localStorage.setItem(
+      BOOT_CACHE_KEY,
+      JSON.stringify({ at: Date.now(), items: items.slice(0, BOOT_CACHE_LIMIT) })
+    )
+  } catch {
+    /* 配额不足时静默放弃，不影响主流程 */
+  }
+}
 
 export const useBookmarksStore = defineStore('bookmarks', () => {
   const bookmarks = ref([])
   const loaded = ref(false)
-  const categoriesStore = useCategoriesStore()
-  const searchQuery = ref('')
-  const activeCategory = ref('all') // 'all' | 'unclassified' | categoryId
-  const statusFilter = ref('all')   // 'all' | 'ok' | 'dead' | 'warn' | 'unknown'
-  const tagFilter = ref('')        // '' = 不筛选, 'tag-name' = 按标签筛选
-  // 多选书签 ID：按窗隔离，selected 是当前活动窗的视图
-  const selectedByPane = reactive({ left: new Set(), right: new Set() })
-  const activeSide = ref('left')
-  // selected 是 ref 代理：getter 返回当前活动窗的 Set 引用，setter 整体替换
-  const selected = ref(selectedByPane.left)
-  // 双向同步：selected 改变 → 写回 selectedByPane[当前活动窗]
-  watch(selected, (v) => {
-    if (activeSide.value === 'left' || activeSide.value === 'right') {
-      selectedByPane[activeSide.value] = v instanceof Set ? v : new Set(v || [])
-    }
-  })
-  watch(activeSide, (side) => {
-    if (side === 'left' || side === 'right') selected.value = selectedByPane[side]
-  }, { immediate: true })
-  function setActiveSide(side) {
-    activeSide.value = (side === 'left' || side === 'right') ? side : 'left'
-    selected.value = selectedByPane[activeSide.value]
+
+  // 首屏内存预读：上次启动的 60 条先进入状态，Vue 挂载后立即可渲染；
+  // 随后 refreshFirstPage 用 SQLite 的真实分页结果校正（stale-while-revalidate）。
+  const canBootstrap =
+    typeof window !== 'undefined' && typeof window.api?.invokeTyped === 'function'
+  const cached = canBootstrap ? readBootstrap() : []
+  const bootstrapped = ref(cached.length > 0)
+  if (cached.length > 0) {
+    bookmarks.value = cached
+    loaded.value = true
   }
-  function paneSet(side) { return (side === 'left' || side === 'right') ? selectedByPane[side] : new Set() }
-  function paneSize(side) { return paneSet(side).size }
-  function paneHas(side, id) { return paneSet(side).has(id) }
-  function paneAdd(side, id) {
-    if (side !== 'left' && side !== 'right') return
-    const s = new Set(selectedByPane[side])
-    s.add(id)
-    selectedByPane[side] = s
-    if (activeSide.value === side) selected.value = s
-  }
-  function paneDelete(side, id) {
-    if (side !== 'left' && side !== 'right') return
-    const s = new Set(selectedByPane[side])
-    s.delete(id)
-    selectedByPane[side] = s
-    if (activeSide.value === side) selected.value = s
-  }
-  function paneClear(side) {
-    if (side !== 'left' && side !== 'right') return
-    const s = new Set()
-    selectedByPane[side] = s
-    if (activeSide.value === side) selected.value = s
-  }
-  function paneSelectAll(side, ids) {
-    if (side !== 'left' && side !== 'right') return
-    const s = new Set(ids || [])
-    selectedByPane[side] = s
-    if (activeSide.value === side) selected.value = s
-  }
-  const lastClickedId = ref('')     // 单击/Shift 范围选择的锚点
-  const sortBy = ref('addedAt')     // 'title' | 'addedAt' | 'status' | 'url' | 'frequency' | 'custom'
-  const sortOrder = ref('desc')      // 'asc' | 'desc'
-  const dateFrom = ref('')           // 高级筛选：日期起
-  const dateTo = ref('')             // 高级筛选：日期止
-  const domainFilter = ref('')       // 高级筛选：域名关键词（逗号分隔）
-  const groupByCategory = ref(false) // 按分类分组显示
-  const readFilter = ref('')         // 阅读状态筛选：'' / 'unread' / 'reading' / 'done'
-  const focusMode = ref(false)      // 专注模式
-
-  // 左右窗独立筛选状态（会话级，不持久化，每次启动从默认值开始）
-  const leftPane = reactive({ ...defaultPaneState() })
-  const rightPane = reactive({ ...defaultPaneState() })
-
-  const viewStateStore = useViewStateStore()
-
-  /**
-   * 取某一窗的 PaneState（reactive，可直接 v-model 写入）。
-   * @param {'left'|'right'} side
-   * @returns {ReturnType<typeof defaultPaneState>}
-   */
-  function getPane(side) {
-    return side === 'left' ? leftPane : rightPane
-  }
-
-  /**
-   * 设置某一窗排序。
-   *
-   * 白名单校验是必须的：旧版把 `<select>` 的复合值（`title-desc` / `manual`）
-   * 直接写进 `pane.sortBy`，导致所有排序都落进 addedAt 兜底分支。
-   *
-   * @param {'left'|'right'} side
-   * @param {string} field 必须属于 SORT_FIELDS，非法值回落 'addedAt'
-   * @param {'asc'|'desc'} [order] 显式指定方向时不翻转（幂等）；省略时同字段翻转 / 换字段取默认方向
-   */
-  function setPaneSort(side, field, order) {
-    const pane = getPane(side)
-    const nextField = SORT_FIELDS.includes(field) ? field : 'addedAt'
-    if (order === 'asc' || order === 'desc') {
-      pane.sortBy = nextField
-      pane.sortOrder = order
-      return
-    }
-    if (pane.sortBy === nextField) {
-      pane.sortOrder = pane.sortOrder === 'asc' ? 'desc' : 'asc'
-      return
-    }
-    pane.sortBy = nextField
-    pane.sortOrder = DEFAULT_SORT_ORDER[nextField] || 'desc'
-  }
-
-  /**
-   * 设置某一窗页码。
-   * @param {'left'|'right'} side
-   * @param {number} page
-   */
-  function setPanePage(side, page) {
-    const pane = getPane(side)
-    const next = Number(page) || 1
-    pane.page = next < 1 ? 1 : next
-  }
-
-  /**
-   * 重置某一窗的全部筛选 / 排序 / 页码（P2-02 预留，尚未接线到 UI）。
-   * @param {'left'|'right'} side
-   */
-  function resetPaneFilters(side) {
-    const pane = getPane(side)
-    Object.assign(pane, defaultPaneState())
-  }
-
-  // 回收站
-  const showRecycled = ref(false)
-  const recycledCount = ref(0)
-
-  // 归档
-  const showArchived = ref(false)
-  const archivedCount = ref(0)
-
-  // 分页
-  const pageSize = ref(60)
-  const currentPage = ref(1)
-
-  // 撤销栈
+  // 撤销栈（保留给批量删除/移动的撤销记录）
   const undoStack = ref([])
-
-  // 状态排序权重统一由 utils/paneFilter.js 的 STATUS_ORDER 提供（UI 与 store 共用一份）
-
-  // 监听 bookmarks 变化更新回收站数量和归档数量
-  watch(bookmarks, (list) => {
-    recycledCount.value = list.filter(b => b.recycled === true).length
-    archivedCount.value = list.filter(b => b.archived === true).length
-  }, { deep: true })
-
-  function setSort(field) {
-    if (sortBy.value === field) {
-      sortOrder.value = sortOrder.value === 'asc' ? 'desc' : 'asc'
-    } else {
-      sortBy.value = field
-      sortOrder.value = field === 'title' ? 'asc' : 'desc'
-    }
-  }
 
   // 所有标签（去重，按使用次数降序）
   const allTags = computed(() => {
@@ -180,181 +100,34 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     return Object.entries(map).sort((a, b) => b[1] - a[1]).map(([tag, count]) => ({ tag, count }))
   })
 
-  // 回收站书签列表
-  const recycled = computed(() => {
-    return bookmarks.value.filter(b => b.recycled === true)
-  })
-
-  // 归档书签列表
-  const archived = computed(() => {
-    return bookmarks.value.filter(b => b.archived === true)
-  })
-
-  // 扁平化 filtered 列表（用于分页）
-  const flatFiltered = computed(() => {
-    const f = filtered.value
-    if (f && f.grouped) return Object.values(f.groups).flat()
-    return f || []
-  })
-
-  // 分页相关
-  const totalPages = computed(() => Math.ceil(flatFiltered.value.length / pageSize.value) || 1)
-  const paginatedFiltered = computed(() => {
-    const list = flatFiltered.value
-    const start = (currentPage.value - 1) * pageSize.value
-    return list.slice(start, start + pageSize.value)
-  })
-
-  /* =====================================================================
-   *  按窗过滤 / 排序 / 分组 / 分页
-   *  —— 方案 C：两个独立 computed + 分发 getter。
-   *     左窗输入不会让右窗重算（各自独立追踪依赖），
-   *     对外仍统一暴露 filteredFor(side) 单一入口。
-   * ===================================================================== */
-
-  /** 某一窗当前选中的分类 key（含 `smart:` 前缀的智能文件夹 key） */
-  function selectedKeyFor(side) {
-    if (side === 'left') return viewStateStore.organizer.leftSelectedKey
-    return viewStateStore.organizer.rightSelectedKey
-  }
-
-  const SMART_PREFIX = 'smart:'
-
-  /**
-   * 按分类范围过滤后的基础集合（不含窗内筛选/排序）。
-   * @param {'left'|'right'} side
-   * @returns {Array<any>}
-   */
-  function baseListFor(side) {
-    const all = bookmarks.value.filter((b) => !b.recycled && !b.archived)
-    const key = selectedKeyFor(side) || ''
-    if (key.startsWith(SMART_PREFIX)) {
-      return smartFolderResults(key.slice(SMART_PREFIX.length))
-    }
-    if (side === 'left') {
-      if (!key || key === 'unclassified') return all.filter((b) => !b.categoryId)
-      if (key === 'all') return all
-      const ids = categoriesStore.descendantIds(key)
-      return all.filter((b) => ids.has(b.categoryId))
-    }
-    if (!key) return []
-    const ids = categoriesStore.descendantIds(key)
-    return all.filter((b) => ids.has(b.categoryId))
-  }
-
-  const filteredLeft = computed(() => computePane({ baseList: baseListFor('left'), pane: leftPane }))
-  const filteredRight = computed(() => computePane({ baseList: baseListFor('right'), pane: rightPane }))
-
-  /**
-   * 某一窗筛选 + 排序后的扁平数组（永远返回数组）。
-   * @param {'left'|'right'} side
-   * @returns {Array<any>}
-   */
-  function filteredFor(side) {
-    return side === 'left' ? filteredLeft.value : filteredRight.value
-  }
-
-  /**
-   * 某一窗当前页切片。
-   * @param {'left'|'right'} side
-   * @returns {Array<any>}
-   */
-  function pagedFor(side) {
-    const pane = getPane(side)
-    return pageSlice(filteredFor(side), pane.page, pageSize.value)
-  }
-
-  /**
-   * 某一窗分页元信息（page 已钳到合法区间）。
-   * @param {'left'|'right'} side
-   * @returns {{page:number,totalPages:number,total:number,pageSize:number}}
-   */
-  function pageInfoFor(side) {
-    const pane = getPane(side)
-    return pageInfo(filteredFor(side), pane.page, pageSize.value)
-  }
-
-  /**
-   * 分组视图：右窗恒为单组；左窗选中具体分类时按直接归属 / 子分类 / 子分类聚合分组。
-   * @param {'left'|'right'} side
-   * @returns {Array<{key:string,label:string,items:Array<any>}>}
-   */
-  function groupsFor(side) {
-    const list = filteredFor(side)
-    if (side === 'right') return [{ key: 'root', label: '', items: list }]
-    const key = selectedKeyFor(side) || ''
-    if (!key || key === 'all' || key === 'unclassified' || key.startsWith(SMART_PREFIX)) {
-      return [{ key: 'root', label: '', items: list }]
-    }
-    const ids = categoriesStore.descendantIds(key)
-    const subs = categoriesStore.categories.filter((c) => c.parentId === key && ids.has(c.id))
-    const direct = list.filter((b) => b.categoryId === key)
-    const accounted = new Set(direct.map((b) => b.id))
-    const groups = []
-    if (direct.length > 0) groups.push({ key, label: '📁 直接归属', items: direct })
-    for (const sub of subs) {
-      const items = list.filter((b) => b.categoryId === sub.id)
-      if (items.length === 0) continue
-      groups.push({ key: sub.id, label: `${sub.icon || '📁'} ${sub.name}`, items })
-      for (const b of items) accounted.add(b.id)
-    }
-    const others = list.filter((b) => !accounted.has(b.id))
-    if (others.length > 0) groups.push({ key: 'descendants', label: '🌿 子分类聚合', items: others })
-    if (groups.length === 0) groups.push({ key: 'root', label: '', items: [] })
-    return groups
-  }
-
-  // 筛选条件变化时回到第一页（与原全局行为一致）
-  watch(filteredLeft, () => { leftPane.page = 1 })
-  watch(filteredRight, () => { rightPane.page = 1 })
+  const recycledCount = computed(() => bookmarks.value.filter((b) => b.recycled === true).length)
+  const archivedCount = computed(() => bookmarks.value.filter((b) => b.archived === true).length)
 
   // ---- 归档操作 ----
   async function archive(id) {
     const i = bookmarks.value.findIndex(b => b.id === id)
-    if (i === -1) return
-    const snapshot = JSON.parse(JSON.stringify(bookmarks.value[i]))
-    await window.api.invoke('bm:update', id, { archived: true })
+    if (i === -1) return false
+    const r = await window.api.invoke('bm:update', id, { archived: true })
+    if (r && r.error) {
+      window.$toast && window.$toast('归档失败: ' + r.error, 'error')
+      return false
+    }
     bookmarks.value[i] = { ...bookmarks.value[i], archived: true }
     pushUndo({ type: 'update', bookmarkId: id, data: { archived: false } })
+    return true
   }
 
   async function unarchive(id) {
     const i = bookmarks.value.findIndex(b => b.id === id)
-    if (i === -1) return
-    const snapshot = JSON.parse(JSON.stringify(bookmarks.value[i]))
-    await window.api.invoke('bm:update', id, { archived: false })
+    if (i === -1) return false
+    const r = await window.api.invoke('bm:update', id, { archived: false })
+    if (r && r.error) {
+      window.$toast && window.$toast('取消归档失败: ' + r.error, 'error')
+      return false
+    }
     bookmarks.value[i] = { ...bookmarks.value[i], archived: false }
     pushUndo({ type: 'update', bookmarkId: id, data: { archived: true } })
-  }
-
-  function toggleSelect(id) {
-    const s = new Set(selected.value)
-    if (s.has(id)) s.delete(id)
-    else s.add(id)
-    selected.value = s
-  }
-  function selectAll() {
-    const f = filtered.value
-    const list = (f && f.grouped) ? Object.values(f.groups).flat() : f
-    selected.value = new Set(list.map(b => b.id))
-  }
-  function clearSelection() {
-    selected.value = new Set()
-  }
-
-  /**
-   * 按窗切换某一条书签的选中状态（selected 的薄封装，避免 UI 直接读写全局 ref）。
-   * @param {'left'|'right'} side
-   * @param {string} id
-   */
-  function paneToggle(side, id) {
-    if (side !== 'left' && side !== 'right') return
-    setActiveSide(side)
-    if (paneHas(side, id)) paneDelete(side, id)
-    else paneAdd(side, id)
-  }
-  function isSelected(id) {
-    return selected.value.has(id)
+    return true
   }
 
   // 记录打开（用于"常用"排序）
@@ -363,128 +136,12 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     if (i === -1) return
     const b = bookmarks.value[i]
     const openCount = (b.openCount || 0) + 1
-    await window.api.invoke('bm:update', id, { openCount, lastOpenedAt: Date.now() })
+    const r = await window.api.invoke('bm:update', id, { openCount, lastOpenedAt: Date.now() })
+    if (r && r.error) return
     bookmarks.value[i] = { ...b, openCount, lastOpenedAt: Date.now() }
   }
 
   // 计算属性
-  const filtered = computed(() => {
-    let list = bookmarks.value
-    // 回收站过滤
-    if (showRecycled.value) {
-      list = list.filter(b => b.recycled === true)
-    } else if (showArchived.value) {
-      list = list.filter(b => b.archived === true)
-    } else {
-      list = list.filter(b => !b.recycled && !b.archived)
-    }
-    if (activeCategory.value === 'unclassified') {
-      list = list.filter((b) => !b.categoryId)
-    } else if (activeCategory.value !== 'all' && !activeCategory.value.startsWith('smart:')) {
-      const categoryId = activeCategory.value
-      const categoryIds = new Set([categoryId])
-      const pending = [categoryId]
-      while (pending.length > 0) {
-        const parentId = pending.pop()
-        for (const category of categoriesStore.categories) {
-          if (category.parentId === parentId && !categoryIds.has(category.id)) {
-            categoryIds.add(category.id)
-            pending.push(category.id)
-          }
-        }
-      }
-      list = list.filter((b) => categoryIds.has(b.categoryId))
-    }
-    if (statusFilter.value !== 'all') {
-      list = list.filter((b) => (b.status || 'unknown') === statusFilter.value)
-    }
-    if (tagFilter.value) {
-      list = list.filter((b) => (b.tags || []).includes(tagFilter.value))
-    }
-    const q = searchQuery.value.trim().toLowerCase()
-    if (q) {
-      list = list.filter((b) =>
-        (b.title || '').toLowerCase().includes(q) ||
-        (b.url || '').toLowerCase().includes(q) ||
-        (b.description || '').toLowerCase().includes(q) ||
-        (b.notes || '').toLowerCase().includes(q) ||
-        (b.tags || []).some((t) => t.toLowerCase().includes(q))
-      )
-    }
-    // 高级筛选：日期范围
-    if (dateFrom.value) {
-      const fromTs = new Date(dateFrom.value).getTime()
-      list = list.filter((b) => (b.addedAt || 0) >= fromTs)
-    }
-    if (dateTo.value) {
-      const toTs = new Date(dateTo.value).getTime() + 86400000 - 1 // 包含当天
-      list = list.filter((b) => (b.addedAt || 0) <= toTs)
-    }
-    // 高级筛选：域名过滤
-    const domainStr = domainFilter.value.trim()
-    if (domainStr) {
-      const domains = domainStr.split(/[,，]/).map(d => d.trim().toLowerCase()).filter(Boolean)
-      if (domains.length > 0) {
-        list = list.filter((b) => {
-          try {
-            const hostname = new URL(b.url).hostname.toLowerCase()
-            return domains.some(d => hostname.includes(d))
-          } catch { return false }
-        })
-      }
-    }
-    // 阅读状态筛选
-    if (readFilter.value && !showRecycled.value && !showArchived.value) {
-      list = list.filter((b) => (b.readStatus || 'unread') === readFilter.value)
-    }
-    // 排序
-    const dir = sortOrder.value === 'asc' ? 1 : -1
-    list = [...list].sort((a, b) => {
-      // 置顶书签始终排在最前面
-      if (a.pinned && !b.pinned) return -1
-      if (!a.pinned && b.pinned) return 1
-      if (sortBy.value === 'custom') {
-        return (a.order || 0) - (b.order || 0)
-      }
-      if (sortBy.value === 'title') {
-        return dir * (a.title || '').localeCompare(b.title || '', 'zh-CN')
-      }
-      if (sortBy.value === 'status') {
-        const wa = STATUS_ORDER[a.status || 'unknown'] ?? 2
-        const wb = STATUS_ORDER[b.status || 'unknown'] ?? 2
-        return dir * (wa - wb)
-      }
-      if (sortBy.value === 'url') {
-        return dir * (a.url || '').localeCompare(b.url || '')
-      }
-      if (sortBy.value === 'frequency') {
-        return dir * ((a.openCount || 0) - (b.openCount || 0)) || dir * ((a.lastOpenedAt || 0) - (b.lastOpenedAt || 0))
-      }
-      // addedAt（默认）
-      return dir * ((a.addedAt || 0) - (b.addedAt || 0))
-    })
-    // 按分类分组
-    if (groupByCategory.value) {
-      const groups = {}
-      for (const b of list) {
-        const catId = b.categoryId || 'unclassified'
-        if (!groups[catId]) groups[catId] = []
-        groups[catId].push(b)
-      }
-      return { grouped: true, groups }
-    }
-    return list
-  })
-
-  const countByCategory = computed(() => {
-    const map = {}
-    for (const b of bookmarks.value) {
-      const k = b.categoryId || 'unclassified'
-      map[k] = (map[k] || 0) + 1
-    }
-    return map
-  })
-
   const stats = computed(() => {
     const active = bookmarks.value.filter(b => !b.recycled && !b.archived)
     const s = { total: active.length, ok: 0, dead: 0, warn: 0, redirect: 0, unknown: 0 }
@@ -495,24 +152,101 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     return s
   })
 
-  // filtered 变化时重置页码（必须在 filtered 声明之后）
-  watch(filtered, () => { currentPage.value = 1 })
-
+  /**
+   * 分层加载：
+   *   1) 先用 SQLite 分页命令取首屏可见的一页 → 立刻可交互；
+   *   2) 空闲时再补齐全量，保证筛选/统计/搜索的完整语义。
+   * 小数据量下两者几乎同时完成；大数据量下首屏不再等待全量序列化。
+   */
   async function load() {
-    bookmarks.value = await window.api.invoke('bm:list')
-    loaded.value = true
+    if (loaded.value) {
+      // 首屏缓存命中：先用真实分页校正，再在空闲时补齐全量；
+      // 一旦全量加载过（bootstrapped=false），后续 load 直接全量刷新，
+      // 绝不能用 60 条首页覆盖已经完整的列表（导入/分类后截断的根因）。
+      if (!bootstrapped.value) return reload()
+      await refreshFirstPage()
+      bootstrapped.value = false
+      scheduleFullLoad()
+      return bookmarks.value
+    }
+
+    await refreshFirstPage()
+
+    if (!loaded.value) {
+      bookmarks.value = await window.api.invoke('bm:list')
+      loaded.value = true
+    }
+    bootstrapped.value = false
+
+    scheduleFullLoad()
     return bookmarks.value
   }
 
-  async function persistAll() {
-    // 必须检查返回值：bm:save 业务失败是 `return { error }` 而不是抛异常，
-    // 吞掉返回值会让「整批没写盘」看起来像成功（批量校验的结果因此一直存不进去）。
-    const r = await window.api.invoke('bm:save', JSON.parse(JSON.stringify(bookmarks.value)))
-    if (r && r.error) {
-      console.error('[persistAll] 保存失败:', r.error)
-      throw new Error(r.error)
+  /**
+   * 取 SQLite 首页分页并写入启动缓存。
+   * 返回是否成功拿到分页结果。
+   */
+  async function refreshFirstPage() {
+    if (typeof window === 'undefined' || typeof window.api?.invokeTyped !== 'function') {
+      return false
     }
-    return true
+    try {
+      const page = await window.api.invokeTyped('get_bookmarks_paged', {
+        // 首屏只取 60 条：满足「骨架 → 首屏数据」的最短路径，
+        // 剩余数据由 scheduleFullLoad 在首帧之后空闲补齐。
+        params: { page: 1, pageSize: 60 }
+      })
+      if (page && Array.isArray(page.items)) {
+        bookmarks.value = page.items
+        loaded.value = true
+        writeBootstrap(page.items)
+        return true
+      }
+    } catch (err) {
+      console.warn('[bookmarks] 分页首屏加载失败，回退全量', err)
+    }
+    return false
+  }
+
+  // 全量加载可重入：同一时刻只跑一个，完成后允许下次 load 再次校正
+  let fullLoadPromise = null
+  function scheduleFullLoad({ immediate = false } = {}) {
+    if (fullLoadPromise) return fullLoadPromise
+    const run = async () => {
+      try {
+        const all = await window.api.invoke('bm:list')
+        // 不再按「长度相等」跳过：条数碰巧一致但内容已变时必须覆盖
+        if (Array.isArray(all)) {
+          bookmarks.value = all
+          writeBootstrap(all)
+        }
+      } catch (err) {
+        console.warn('[bookmarks] 后台全量加载失败', err)
+      } finally {
+        fullLoadPromise = null
+      }
+    }
+    if (!immediate && typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      fullLoadPromise = new Promise((resolve) => {
+        window.requestIdleCallback(() => { run().finally(resolve) }, { timeout: 1200 })
+      })
+    } else {
+      fullLoadPromise = run()
+    }
+    return fullLoadPromise
+  }
+
+  /** 强制从数据库重新拉取全量（导入、批改、快照恢复、切库之后使用）。 */
+  async function reload() {
+    fullLoadPromise = null
+    const all = await window.api.invoke('bm:list')
+    if (Array.isArray(all)) {
+      bookmarks.value = all
+      writeBootstrap(all)
+    }
+    loaded.value = true
+    bootstrapped.value = false
+    return bookmarks.value
   }
 
   // ---- 撤销操作 ----
@@ -520,50 +254,154 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     undoStack.value = [...undoStack.value.slice(-(30 - 1)), action]
   }
 
+  /**
+   * 撤销上一步。
+   *
+   * 返回 `Promise<boolean>`：只有真正执行了撤销才返回 `true`。
+   * 空栈 / 后端报错 / 全部失败都返回 `false`，调用方据此决定是否提示成功——
+   * 否则 Ctrl+Z 在空栈上也会弹「已撤销」，变成假反馈。
+   */
   async function undo() {
-    if (undoStack.value.length === 0) return
+    if (undoStack.value.length === 0) return false
     const action = undoStack.value[undoStack.value.length - 1]
     undoStack.value = undoStack.value.slice(0, -1)
     switch (action.type) {
-      case 'delete':
-        await restore(action.bookmarkId)
-        break
+      case 'delete': {
+        const ok = await restore(action.bookmarkId)
+        return ok === true
+      }
       case 'update': {
-        await window.api.invoke('bm:update', action.bookmarkId, action.data)
+        const r = await window.api.invoke('bm:update', action.bookmarkId, action.data)
+        if (r && r.error) {
+          window.$toast && window.$toast('撤销失败: ' + r.error, 'error')
+          return false
+        }
         const idx = bookmarks.value.findIndex(b => b.id === action.bookmarkId)
         if (idx !== -1) bookmarks.value[idx] = { ...bookmarks.value[idx], ...action.data }
-        break
+        return true
       }
-      case 'add':
-        await window.api.invoke('bm:delete', action.bookmarkId)
+      case 'add': {
+        const r = await window.api.invoke('bm:delete', action.bookmarkId)
+        if (r && r.error) {
+          window.$toast && window.$toast('撤销新增失败: ' + r.error, 'error')
+          return false
+        }
         bookmarks.value = bookmarks.value.filter(b => b.id !== action.bookmarkId)
-        break
+        return true
+      }
       case 'move': {
-        await window.api.invoke('bm:update', action.bookmarkId, { categoryId: action.data.categoryId })
+        const r = await window.api.invoke('bm:update', action.bookmarkId, { categoryId: action.data.categoryId })
+        if (r && r.error) {
+          window.$toast && window.$toast('撤销移动失败: ' + r.error, 'error')
+          return false
+        }
         const mi = bookmarks.value.findIndex(b => b.id === action.bookmarkId)
         if (mi !== -1) bookmarks.value[mi] = { ...bookmarks.value[mi], categoryId: action.data.categoryId }
-        break
+        return true
       }
       case 'addTag':
       case 'removeTag': {
-        await window.api.invoke('bm:update', action.bookmarkId, { tags: action.data.tags })
+        const r = await window.api.invoke('bm:update', action.bookmarkId, { tags: action.data.tags })
+        if (r && r.error) {
+          window.$toast && window.$toast('撤销标签失败: ' + r.error, 'error')
+          return false
+        }
         const ti = bookmarks.value.findIndex(b => b.id === action.bookmarkId)
         if (ti !== -1) bookmarks.value[ti] = { ...bookmarks.value[ti], tags: action.data.tags }
-        break
+        return true
+      }
+      case 'moveBatch': {
+        const items = Array.isArray(action.items) ? action.items : []
+        if (items.length === 0) return false
+        const updates = items.map((it) => ({
+          id: it.id,
+          data: {
+            categoryId: it.data.categoryId ?? null,
+            manualCategoryId: it.data.manualCategoryId ?? null,
+            manualSet: it.data.manualSet === true,
+            _isManual: it.data.manualSet === true
+          }
+        }))
+        const r = await window.api.invoke('bm:updateBatch', updates)
+        if (r && r.error) {
+          window.$toast && window.$toast('撤销批量移动失败: ' + r.error, 'error')
+          return false
+        }
+        for (const it of items) {
+          const idx = bookmarks.value.findIndex(b => b.id === it.id)
+          if (idx !== -1) {
+            bookmarks.value[idx] = {
+              ...bookmarks.value[idx],
+              categoryId: it.data.categoryId ?? null,
+              manualCategoryId: it.data.manualCategoryId ?? null,
+              manualSet: it.data.manualSet === true
+            }
+          }
+        }
+        return true
       }
       case 'batchDelete': {
-        const ids = action.bookmarkIds
-        const snapshots = action.data
-        for (let i = 0; i < ids.length; i++) {
-          await window.api.invoke('bm:update', ids[i], { recycled: false, recycledAt: null })
+        const ids = Array.isArray(action.bookmarkIds) ? action.bookmarkIds : []
+        const snapshots = Array.isArray(action.data) ? action.data : []
+        if (ids.length === 0) return false
+        // 单次批量还原 IPC：逐条 update 在几百条时会打出几百次 SQLite 写入
+        let restored = new Set()
+        try {
+          const r = await window.api.invoke('bm:restoreBatch', ids)
+          // 返回空 / 报错 / 零恢复都不算撤销成功，避免 Ctrl+Z 假反馈
+          if (!r || r.error || Number(r.count ?? 0) <= 0) return false
+          restored = new Set(ids)
+        } catch {
+          // 旧后端没有批量通道（调用直接抛错）时回退逐条
+          for (const id of ids) {
+            const r = await window.api.invoke('bm:update', id, { recycled: false, recycledAt: null })
+            if (r && !r.error) restored.add(id)
+          }
         }
         for (const snapshot of snapshots) {
+          if (!restored.has(snapshot.id)) continue
           const si = bookmarks.value.findIndex(b => b.id === snapshot.id)
           if (si !== -1) bookmarks.value[si] = { ...bookmarks.value[si], ...snapshot }
         }
-        break
+        // 快照缺失（历史撤销项）时至少把 recycled 标记清掉
+        if (snapshots.length === 0) {
+          for (const b of bookmarks.value) {
+            if (restored.has(b.id)) { b.recycled = false; b.recycledAt = null }
+          }
+        }
+        if (restored.size === 0) return false
+        if (restored.size !== ids.length) {
+          window.$toast && window.$toast('部分书签恢复失败，请重试', 'error')
+        }
+        return true
       }
+      default:
+        return false
     }
+  }
+
+  /** 清空撤销栈：切换环境 / 数据目录后旧记录指向的书签已不属于当前库。 */
+  function clearUndoStack() {
+    undoStack.value = []
+  }
+
+  /**
+   * 按书签 ID 剪除失效的撤销记录。
+   *
+   * 永久删除后这些 ID 已不存在，留着会让下次 Ctrl+Z 变成一次必然失败的空操作。
+   * 需同时覆盖三种形态：单条 `bookmarkId`、批量 `bookmarkIds`、批量移动 `items`。
+   * @param {string[]} ids
+   */
+  function pruneUndoForIds(ids) {
+    const removed = new Set((Array.isArray(ids) ? ids : []).filter(Boolean))
+    if (removed.size === 0) return
+    undoStack.value = undoStack.value.filter((action) => {
+      if (action.bookmarkId && removed.has(action.bookmarkId)) return false
+      if (Array.isArray(action.bookmarkIds) && action.bookmarkIds.some((id) => removed.has(id))) return false
+      // moveBatch 的记录主体在 items 里，逐个 id 比对
+      if (Array.isArray(action.items) && action.items.some((it) => removed.has(it?.id))) return false
+      return true
+    })
   }
 
   // ---- 回收站操作 ----
@@ -572,32 +410,48 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     if (i === -1) return false
     const snapshot = JSON.parse(JSON.stringify(bookmarks.value[i]))
     const updated = await window.api.invoke('bm:update', id, { recycled: true, recycledAt: new Date().toISOString() })
-    if (updated) {
+    if (updated && !updated.error) {
       bookmarks.value[i] = { ...bookmarks.value[i], recycled: true, recycledAt: new Date().toISOString() }
       pushUndo({ type: 'delete', bookmarkId: id, data: snapshot })
       return true
     }
-    window.$toast && window.$toast('移入回收站失败', 'error')
+    window.$toast && window.$toast('移入回收站失败: ' + (updated?.error || '未知错误'), 'error')
     return false
   }
   async function restore(id) {
     const i = bookmarks.value.findIndex(b => b.id === id)
-    if (i === -1) return
+    if (i === -1) return false
     const updated = await window.api.invoke('bm:update', id, { recycled: false, recycledAt: null })
-    if (updated) {
+    if (updated && !updated.error) {
       bookmarks.value[i] = { ...bookmarks.value[i], recycled: false, recycledAt: null }
+      return true
     }
+    window.$toast && window.$toast('恢复失败: ' + (updated?.error || '未知错误'), 'error')
+    return false
   }
 
   async function emptyRecycleBin() {
     const recycledItems = bookmarks.value.filter(b => b.recycled === true)
-    const recycledIds = new Set(recycledItems.map(b => b.id))
-    for (const b of recycledItems) {
-      await window.api.invoke('bm:delete', b.id)
+    if (recycledItems.length === 0) return true
+    // 单次 IPC 清空：逐条 bm:delete 在回收站上千条时会把 UI 卡住几十秒
+    let result = null
+    try {
+      result = await window.api.invoke('bm:emptyTrash')
+    } catch {
+      result = null
     }
-    bookmarks.value = bookmarks.value.filter(b => !recycledIds.has(b.id))
-    // 清除已永久删除项的撤销记录
-    undoStack.value = undoStack.value.filter(a => !recycledIds.has(a.bookmarkId))
+    if (!result || result.error) {
+      window.$toast && window.$toast(
+        `清空回收站失败: ${result?.error || '当前环境不支持该操作'}`,
+        'error'
+      )
+      return false
+    }
+    const removedIds = new Set(recycledItems.map(b => b.id))
+    bookmarks.value = bookmarks.value.filter(b => !removedIds.has(b.id))
+    // 已永久删除的条目不再可撤销：清掉单条 / 批量 / moveBatch 三种记录
+    pruneUndoForIds([...removedIds])
+    return true
   }
 
   async function add(input) {
@@ -615,7 +469,7 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     if (i === -1) return null
     // 操作前保存快照
     const snapshot = JSON.parse(JSON.stringify(bookmarks.value[i]))
-    const payload = { ...patch, _isManual: !!opts.isManual }
+    const payload = { ...patch, _isManual: opts.isManual ?? patch._isManual ?? false }
     const updated = await window.api.invoke('bm:update', id, payload)
     if (updated && updated.error) { window.$toast && window.$toast('更新失败: ' + updated.error, 'error'); return null }
     if (updated) {
@@ -626,7 +480,7 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
   }
 
   async function remove(id) {
-    await softDelete(id)
+    return softDelete(id)
   }
 
   async function togglePin(id) {
@@ -655,7 +509,7 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     if (!ok) {
       for (const id of ids) {
         const updated = await window.api.invoke('bm:update', id, { recycled: true, recycledAt: now })
-        if (!updated) continue
+        if (!updated || updated.error) continue
         const i = bookmarks.value.findIndex(b => b.id === id)
         if (i !== -1) bookmarks.value[i] = { ...bookmarks.value[i], recycled: true, recycledAt: now }
       }
@@ -674,16 +528,27 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
   // 移动到分类（手动）
   async function moveToCategory(id, categoryId, opts = {}) {
     const bm = getById(id)
-    if (!bm) return
+    if (!bm) return false
     const snapshot = JSON.parse(JSON.stringify(bm))
-    const r = await window.api.invoke('bm:update', id, { categoryId, _isManual: true })
+    const isManual = opts.manual !== false
+    const r = await window.api.invoke('bm:update', id, { categoryId, _isManual: isManual })
     if (r && !r.error) {
       const idx = bookmarks.value.findIndex(b => b.id === id)
       if (idx !== -1) {
-        bookmarks.value[idx] = { ...bookmarks.value[idx], manualCategoryId: categoryId, manualSet: opts.manual !== false, categoryId }
+        const next = { ...bookmarks.value[idx], categoryId }
+        // 自动分类不得污染手动标记，与后端 _isManual=false 的语义保持一致
+        if (isManual) {
+          next.manualCategoryId = categoryId
+          next.manualSet = true
+        }
+        bookmarks.value[idx] = next
       }
       pushUndo({ type: 'move', bookmarkId: id, data: snapshot })
+      return true
+    } else if (r && r.error) {
+      window.$toast && window.$toast('移动失败: ' + r.error, 'error')
     }
+    return false
   }
 
   // 批量移动书签到分类（一次 IPC，事务友好）
@@ -691,22 +556,30 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     const list = ids.map(id => ({ id, b: getById(id) })).filter(x => x.b)
     if (list.length === 0) return 0
     const snapshots = list.map(x => ({ id: x.id, data: JSON.parse(JSON.stringify(x.b)) }))
-    const updates = list.map(x => ({ id: x.id, data: { categoryId, _isManual: true } }))
+    const isManual = opts.manual !== false
+    const updates = list.map(x => ({ id: x.id, data: { categoryId, _isManual: isManual } }))
     const r = await window.api.invoke('bm:updateBatch', updates)
     if (r && !r.error) {
       for (const x of list) {
         const idx = bookmarks.value.findIndex(b => b.id === x.id)
         if (idx !== -1) {
-          bookmarks.value[idx] = {
+          const next = {
             ...bookmarks.value[idx],
-            manualCategoryId: categoryId,
-            manualSet: opts.manual !== false,
             categoryId
           }
+          // 自动分类只更新分类归属，保留原有手动标记
+          if (isManual) {
+            next.manualCategoryId = categoryId
+            next.manualSet = true
+          }
+          bookmarks.value[idx] = next
         }
       }
       pushUndo({ type: 'moveBatch', items: snapshots })
       return list.length
+    }
+    if (r && r.error) {
+      window.$toast && window.$toast('批量移动失败: ' + r.error, 'error')
     }
     return 0
   }
@@ -727,17 +600,16 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
   // 批量应用自动分类
   async function applyAutoClassify(opts) {
     const payload = JSON.parse(JSON.stringify(bookmarks.value))
-    const classified = await window.api.invoke('classify:apply', payload, opts || {})
-    if (!classified || classified.error) {
-      window.$toast && window.$toast('自动分类失败: ' + (classified?.error || '未知错误'), 'error')
-      return bookmarks.value
+    const result = await window.api.invoke('classify:apply', payload, opts || {})
+    if (!result || result.error) {
+      window.$toast && window.$toast('自动分类失败: ' + (result?.error || '未知错误'), 'error')
+      return null
     }
-    if (!Array.isArray(classified)) {
+    if (result.ok !== true) {
       window.$toast && window.$toast('自动分类返回格式异常', 'error')
-      return bookmarks.value
+      return null
     }
-    bookmarks.value = classified
-    return classified
+    return result
   }
 
   // 从快照恢复
@@ -747,13 +619,19 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
       window.$toast && window.$toast('恢复快照失败: ' + (result?.error || '未知错误'), 'error')
       return 0
     }
-    await load()
+    await reload()
+    // 快照恢复会整体替换书签库：旧撤销记录指向的条目可能已被删除或改写
+    clearUndoStack()
     return result.restored
   }
 
   // 批量更新排序
   async function reorder(orders) {
     const r = await window.api.invoke('bm:reorder', orders)
+    if (r && r.error) {
+      window.$toast && window.$toast('排序保存失败: ' + r.error, 'error')
+      return r
+    }
     if (r && r.changed) {
       for (const o of orders) {
         const idx = bookmarks.value.findIndex(b => b.id === o.id)
@@ -768,84 +646,16 @@ export const useBookmarksStore = defineStore('bookmarks', () => {
     await update(id, { readStatus: status })
   }
 
-  // 智能文件夹结果
-  function smartFolderResults(folderId) {
-    const settingsStore = useSettingsStore()
-    const folder = (settingsStore.settings.smartFolders || []).find(f => f.id === folderId)
-    if (!folder) return []
-    let list = bookmarks.value
-    if (folder.query) {
-      const q = folder.query.trim().toLowerCase()
-      if (q) {
-        list = list.filter(b =>
-          (b.title || '').toLowerCase().includes(q) ||
-          (b.url || '').toLowerCase().includes(q) ||
-          (b.tags || []).some(t => t.toLowerCase().includes(q))
-        )
-      }
-    }
-    if (folder.domainFilter) {
-      const domains = folder.domainFilter.split(/[,，]/).map(d => d.trim().toLowerCase()).filter(Boolean)
-      if (domains.length > 0) {
-        list = list.filter(b => {
-          try {
-            const hostname = new URL(b.url).hostname.toLowerCase()
-            return domains.some(d => hostname.includes(d))
-          } catch { return false }
-        })
-      }
-    }
-    if (folder.statusFilter && folder.statusFilter !== 'all') {
-      list = list.filter(b => (b.status || 'unknown') === folder.statusFilter)
-    }
-    if (folder.tagFilter) {
-      list = list.filter(b => (b.tags || []).includes(folder.tagFilter))
-    }
-    if (folder.dateFrom) {
-      const fromTs = new Date(folder.dateFrom).getTime()
-      list = list.filter(b => (b.addedAt || 0) >= fromTs)
-    }
-    if (folder.dateTo) {
-      const toTs = new Date(folder.dateTo).getTime() + 86400000 - 1
-      list = list.filter(b => (b.addedAt || 0) <= toTs)
-    }
-    // 保存时的阅读状态与所在分类范围（UI 新建的智能文件夹才写这两个字段，老数据缺省跳过）
-    if (folder.readFilter) {
-      list = list.filter(b => (b.readStatus || 'unread') === folder.readFilter)
-    }
-    if (folder.categoryKey && folder.categoryKey !== 'all') {
-      if (folder.categoryKey === 'unclassified') {
-        list = list.filter(b => !b.categoryId)
-      } else {
-        const ids = categoriesStore.descendantIds(folder.categoryKey)
-        list = list.filter(b => ids.has(b.categoryId))
-      }
-    }
-    return list
-  }
-
   return {
-    bookmarks, loaded, searchQuery, activeCategory, statusFilter, tagFilter, selected,
-    sortBy, sortOrder, dateFrom, dateTo, domainFilter, groupByCategory, readFilter,
-    filtered, flatFiltered, paginatedFiltered, countByCategory, stats, allTags,
-    pageSize, currentPage, totalPages,
-    showRecycled, recycledCount, recycled,
-    showArchived, archivedCount, archived,
+    bookmarks, loaded, bootstrapped, stats, allTags,
+    recycledCount, archivedCount,
     softDelete, restore, emptyRecycleBin,
     archive, unarchive,
-    undoStack, undo,
-    load, persistAll, add, update, remove, removeBatch, getById,
+    undoStack, undo, clearUndoStack, pruneUndoForIds,
+    load, reload, add, update, remove, removeBatch, getById,
     moveToCategory, moveBatchToCategory, addTagBatch, applyAutoClassify, restoreSnapshot,
-    toggleSelect, selectAll, clearSelection, isSelected,
-    // 按窗隔离的多选状态
-    activeSide, setActiveSide, selectedByPane, paneSize, paneHas, paneAdd, paneDelete, paneClear, paneSelectAll, paneSet, paneToggle,
-    setSort, recordOpen, reorder, togglePin, setReadStatus, smartFolderResults,
-    focusMode,
-    // 左右窗独立筛选 / 排序 / 分页
-    leftPane, rightPane, getPane, setPaneSort, setPanePage, resetPaneFilters,
-    filteredFor, groupsFor, pagedFor, pageInfoFor, filteredLeft, filteredRight,
-    selectedKeyFor, baseListFor,
-    // 枚举（UI 与 store 共用同一份，避免两边各写一套）
-    SORT_FIELDS, STATUS_ORDER, DEFAULT_SORT_ORDER
+    recordOpen, reorder, togglePin, setReadStatus
   }
 })
+
+

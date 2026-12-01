@@ -27,6 +27,9 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
+// CI 只做构建与测试：本地 IDE 污染恢复逻辑不应在流水线中触碰工作区
+if (process.env.CI) process.exit(0)
+
 /** 守卫名单：出现过的重灾区排最前；要加新文件往这里追加即可 */
 const GUARD_FILES = ['src/stores/bookmarks.js']
 

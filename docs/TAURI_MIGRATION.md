@@ -1,5 +1,10 @@
 # Tauri 2.0 迁移说明（阶段一：Tauri 壳 + Node 侧车）
 
+> **⚠️ 已废弃（历史文档）**
+> 本文描述的是「Tauri + Node 侧车 + TCP 回环桥接」的过渡架构。
+> 项目已完成纯 Tauri v2 + SQLite 重构：侧车、TCP 桥接、Electron 构建链路均已删除。
+> 当前架构、Schema 与 DAL 规范见 [ARCHITECTURE-MIGRATION.md](./ARCHITECTURE-MIGRATION.md)。
+
 > 目标：把桌面外壳从 Electron 30 换成 Tauri 2.0，**业务代码零改动**。
 > 采用分阶段策略，先保证 106 个 IPC 通道与真实数据全线可用，再逐步把高频模块 Rust 化。
 

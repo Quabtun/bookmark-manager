@@ -1,108 +1,107 @@
-//! 数据目录解析：逐行镜像 `sidecar/electron-shim.mjs::userData()` 与
-//! `electron/main/store.js` 顶部的「从 settings.json 恢复自定义 dataDir」逻辑，
-//! 保证 Rust 与 Node 侧车解析出**同一个目录**。
+//! 数据目录解析与持久化。
 //!
-//! 自定义 dataDir 是真实用户在用的功能（`settings.dataDir`），必须继续支持。
+//! 与旧实现的差异：自定义 dataDir 的「指针」不再依赖 settings.json
+//! （它已经被迁移进 SQLite，读取它需要先知道数据库在哪，形成循环依赖），
+//! 改为 `<默认目录>/datadir.txt`。迁移期仍兼容从旧 settings.json 读取。
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::models::Kind;
-
-/// 与 Electron `app.getPath('userData')` / 侧车 `userData()` 一致的应用目录名。
+/// 与 Electron `app.getPath('userData')` 一致的应用目录名。
 const APP_NAME: &str = "bookmark-manager";
+const POINTER: &str = "datadir.txt";
 
-/// 数据目录集合：默认目录 + 当前目录（可能是自定义 dataDir）。
 #[derive(Clone, Debug)]
 pub struct DataPaths {
-    pub(crate) default_dir: PathBuf,
-    pub(crate) current_dir: PathBuf,
+    pub default: PathBuf,
+    pub current: PathBuf,
 }
 
 impl DataPaths {
-    /// 解析数据目录：默认目录 → 读其 `settings.json` 的 `dataDir` 覆盖。
-    ///
-    /// 与 store.js 的差异仅在「解析不出目录时」：这里回退到 `.`，
-    /// 保证不会因为环境变量缺失而让应用启动失败。
-    pub fn resolve() -> Result<Self, String> {
-        let default_dir = default_dir();
-        let mut current_dir = default_dir.clone();
+    pub fn resolve() -> Self {
+        resolve()
+    }
+}
 
-        let settings_path = default_dir.join(Kind::Settings.file_name());
-        if settings_path.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&settings_path) {
-                if !raw.trim().is_empty() {
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(Value::String(custom)) = map.get("dataDir") {
-                            let custom = custom.trim();
-                            if !custom.is_empty() {
-                                let candidate = PathBuf::from(custom);
-                                // 与 store.js 一致：目录必须已存在，且与默认目录不同
-                                if candidate.exists() && candidate != default_dir {
-                                    current_dir = candidate;
-                                }
-                            }
+/// 解析默认目录与当前目录。
+pub fn resolve() -> DataPaths {
+    let default = default_dir();
+    let mut current = default.clone();
+
+    // 1) 新指针文件
+    let pointer = default.join(POINTER);
+    if let Ok(raw) = std::fs::read_to_string(&pointer) {
+        let candidate = raw.trim();
+        if !candidate.is_empty() {
+            let path = PathBuf::from(candidate);
+            if path.exists() && path != default {
+                current = path;
+            }
+        }
+    }
+
+    // 2) 迁移兼容：旧 settings.json 里的 dataDir
+    if current == default {
+        let legacy = default.join("settings.json");
+        if let Ok(raw) = std::fs::read_to_string(&legacy) {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                if let Some(Value::String(custom)) = map.get("dataDir") {
+                    let custom = custom.trim();
+                    if !custom.is_empty() {
+                        let path = PathBuf::from(custom);
+                        if path.exists() && path != default {
+                            current = path;
                         }
                     }
                 }
             }
         }
-
-        Ok(Self { default_dir, current_dir })
     }
 
-    /// 当前数据目录（自定义 dataDir 生效时即自定义目录）。
-    pub fn current(&self) -> PathBuf {
-        self.current_dir.clone()
-    }
-
-    /// 默认数据目录（`%APPDATA%\bookmark-manager`）。
-    pub fn default(&self) -> PathBuf {
-        self.default_dir.clone()
-    }
-
-    /// 某个域对应的文件绝对路径。
-    pub fn file(&self, kind: Kind) -> PathBuf {
-        self.current_dir.join(kind.file_name())
-    }
-
-    /// 切换当前数据目录（不存在则创建），成功返回新的当前目录。
-    pub fn set_current<P: AsRef<Path>>(&mut self, dir: P) -> Result<PathBuf, String> {
-        let target = dir.as_ref().to_path_buf();
-        if !target.as_os_str().is_empty() {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| format!("创建数据目录失败 {}: {e}", target.display()))?;
-        }
-        self.current_dir = target;
-        Ok(self.current_dir.clone())
-    }
-
-    /// 恢复为默认数据目录。
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
-        self.current_dir = self.default_dir.clone();
-    }
-
-    /// 创建数据目录及其子目录，与 `store.js::ensureDirs()` 完全一致。
-    pub fn ensure_dirs(&self) -> Result<(), String> {
-        let dirs = [
-            self.current_dir.clone(),
-            self.current_dir.join("previews"),
-            self.current_dir.join("previews").join("images"),
-            self.current_dir.join("favicons"),
-        ];
-        for dir in dirs {
-            if !dir.exists() {
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| format!("创建目录失败 {}: {e}", dir.display()))?;
-            }
-        }
-        Ok(())
-    }
+    DataPaths { default, current }
 }
 
-/// 用户主目录（Windows 用 USERPROFILE，其它用 HOME）。
+/// 设置自定义数据目录：创建目录 + 写入指针文件。
+pub fn set_data_dir(dir: &str, default: &Path) -> Result<PathBuf, String> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err("数据目录路径为空".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&target)
+        .map_err(|e| format!("创建数据目录失败 {}: {e}", target.display()))?;
+    let pointer = default.join(POINTER);
+    if let Some(parent) = pointer.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&pointer, target.to_string_lossy().as_bytes())
+        .map_err(|e| format!("写入数据目录指针失败: {e}"))?;
+    Ok(target)
+}
+
+/// 恢复默认数据目录：删除指针文件，并清理旧版 settings.json 中的 dataDir 残留。
+pub fn reset_data_dir(default: &Path) -> Result<(), String> {
+    let pointer = default.join(POINTER);
+    if pointer.exists() {
+        std::fs::remove_file(&pointer).map_err(|e| format!("重置数据目录失败: {e}"))?;
+    }
+    // 迁移兼容：若旧 settings.json 仍带 dataDir，下次启动会重新指向旧目录，
+    // 必须一并清除，否则「恢复默认」在重启后失效。
+    let legacy = default.join("settings.json");
+    if let Ok(raw) = std::fs::read_to_string(&legacy) {
+        if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw) {
+            if map.remove("dataDir").is_some() {
+                let text = serde_json::to_string_pretty(&Value::Object(map))
+                    .map_err(|e| format!("清理旧数据目录配置失败: {e}"))?;
+                std::fs::write(&legacy, text)
+                    .map_err(|e| format!("清理旧数据目录配置失败: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn home_dir() -> Option<PathBuf> {
     for key in ["USERPROFILE", "HOME"] {
         if let Ok(value) = std::env::var(key) {
@@ -114,7 +113,6 @@ fn home_dir() -> Option<PathBuf> {
     None
 }
 
-/// 平台对应的「应用数据根」：`%APPDATA%` / `~/Library/Application Support` / `$XDG_DATA_HOME`。
 fn app_data_root() -> PathBuf {
     if cfg!(windows) {
         if let Ok(value) = std::env::var("APPDATA") {
@@ -142,8 +140,8 @@ fn app_data_root() -> PathBuf {
     PathBuf::from(".")
 }
 
-/// 默认数据目录。`BM_USER_DATA` 与侧车 shim 的 `userData()` 语义一致（直接生效，不再拼应用名）。
-fn default_dir() -> PathBuf {
+/// 默认数据目录（`BM_USER_DATA` 优先，便于测试与便携模式）。
+pub fn default_dir() -> PathBuf {
     if let Ok(value) = std::env::var("BM_USER_DATA") {
         if !value.trim().is_empty() {
             return PathBuf::from(value);
@@ -156,26 +154,33 @@ fn default_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// 恢复默认目录必须同时清掉指针文件与旧 settings.json 的 dataDir，
+    /// 否则重启后会重新指向自定义目录。
     #[test]
-    fn file_names_are_absolute_under_current_dir() {
-        let paths = DataPaths {
-            default_dir: PathBuf::from("D:/data"),
-            current_dir: PathBuf::from("D:/data"),
-        };
-        assert_eq!(paths.file(Kind::Bookmarks), PathBuf::from("D:/data/bookmarks.json"));
-        assert_eq!(paths.file(Kind::Categories), PathBuf::from("D:/data/categories.json"));
-        assert_eq!(paths.file(Kind::Settings), PathBuf::from("D:/data/settings.json"));
-    }
+    fn reset_clears_pointer_and_legacy_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "bm-paths-reset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(POINTER), dir.join("custom").to_string_lossy().as_bytes()).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"dark","dataDir":"/tmp/custom-data"}"#,
+        )
+        .unwrap();
 
-    #[test]
-    fn set_current_and_reset() {
-        let mut paths = DataPaths {
-            default_dir: PathBuf::from("D:/data"),
-            current_dir: PathBuf::from("D:/data"),
-        };
-        paths.current_dir = PathBuf::from("D:/custom");
-        assert_eq!(paths.current(), PathBuf::from("D:/custom"));
-        paths.reset();
-        assert_eq!(paths.current(), PathBuf::from("D:/data"));
+        reset_data_dir(&dir).expect("重置失败");
+        assert!(!dir.join(POINTER).exists(), "指针文件必须删除");
+        let raw = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.get("dataDir").is_none(), "旧 dataDir 残留必须清除");
+        assert_eq!(parsed["theme"], serde_json::json!("dark"), "其他设置不得丢失");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

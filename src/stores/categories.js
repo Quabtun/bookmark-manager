@@ -43,9 +43,68 @@ export function isAncestorOf(categories, ancestorId, descendantId) {
   return false
 }
 
+const CAT_CACHE_KEY = 'bm.categories.bootstrap.v1'
+
+function categoryCacheBlocked() {
+  if (typeof window === 'undefined') return false
+  if (window.__BM_LOCK_ACTIVE__ === true || window.__BM_VAULT_LOCKED__ === true) {
+    return true
+  }
+  try {
+    return localStorage.getItem('bm.bootstrap.block') === '1'
+  } catch {
+    return false
+  }
+}
+
+function readCategoryCache() {
+  if (typeof localStorage === 'undefined') return []
+  if (categoryCacheBlocked()) {
+    try {
+      localStorage.removeItem(CAT_CACHE_KEY)
+    } catch {
+      /* 忽略 */
+    }
+    return []
+  }
+  try {
+    const raw = localStorage.getItem(CAT_CACHE_KEY)
+    const parsed = raw ? JSON.parse(raw) : null
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function writeCategoryCache(list) {
+  if (typeof localStorage === 'undefined' || !Array.isArray(list)) return
+  if (categoryCacheBlocked()) {
+    try {
+      localStorage.removeItem(CAT_CACHE_KEY)
+    } catch {
+      /* 忽略 */
+    }
+    return
+  }
+  try {
+    localStorage.setItem(CAT_CACHE_KEY, JSON.stringify(list))
+  } catch {
+    /* 配额不足时放弃缓存 */
+  }
+}
+
 export const useCategoriesStore = defineStore('categories', () => {
   const categories = ref([])
   const loaded = ref(false)
+
+  // 分类树同样做首屏预读：左栏不必等待 IPC 即可渲染
+  if (typeof window !== 'undefined' && typeof window.api?.invoke === 'function') {
+    const cached = readCategoryCache()
+    if (cached.length > 0) {
+      categories.value = cached
+      loaded.value = true
+    }
+  }
 
   const sorted = computed(() => [...categories.value].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)))
   const byId = computed(() => {
@@ -55,18 +114,6 @@ export const useCategoriesStore = defineStore('categories', () => {
   })
   // 树形结构（用于分类管理弹窗等保留全量数据的地方）
   const tree = computed(() => buildTree(sorted.value))
-
-  // 仅“手动添加”的分类树（按 origin 划分，兼容旧数据 manual=true）
-  const manualList = computed(() => categories.value.filter((c) => {
-    if (c.origin === 'imported') return false
-    if (c.origin === 'manual') return true
-    return c.manual !== false
-  }))
-  const manualTree = computed(() => buildTree(manualList.value))
-
-  // 仅“导入”的分类树（浏览器/HTML/CSV/JSON/Pocket 等导入流产生的分类）
-  const importedList = computed(() => categories.value.filter((c) => c.origin === 'imported'))
-  const importedTree = computed(() => buildTree(importedList.value))
 
   function buildTree(list) {
     const map = {}
@@ -92,15 +139,28 @@ export const useCategoriesStore = defineStore('categories', () => {
   }
 
   async function load() {
-    categories.value = await window.api.invoke('cat:list')
+    const all = await window.api.invoke('cat:list')
+    if (Array.isArray(all)) {
+      categories.value = all
+      writeCategoryCache(all)
+    }
     loaded.value = true
   }
 
   async function save(list) {
+    const previous = categories.value
     categories.value = list
-    const r = await window.api.invoke('cat:save', JSON.parse(JSON.stringify(list)))  // 深拷贝确保序列化
-    if (r && r.error) throw new Error(r.error)
-    return r
+    // synthetic 只是渲染占位，绝不能落盘成「导入-cat-xxx」幽灵分类
+    const payload = list.filter((c) => !c.synthetic)
+    try {
+      const r = await window.api.invoke('cat:save', JSON.parse(JSON.stringify(payload)))  // 深拷贝确保序列化
+      if (r && r.error) throw new Error(r.error)
+      return r
+    } catch (err) {
+      // 写盘失败必须回滚内存，避免 UI 与磁盘分裂
+      categories.value = previous
+      throw err
+    }
   }
 
   async function add(cat) {
@@ -140,9 +200,15 @@ export const useCategoriesStore = defineStore('categories', () => {
   }
 
   async function remove(id) {
+    const previous = categories.value
     categories.value = categories.value.filter((c) => c.id !== id)
-    // 异步保存，不阻塞UI
-    save(categories.value).catch(() => {})
+    try {
+      await save(categories.value)
+    } catch (err) {
+      // 落盘失败必须恢复内存，绝不能让 UI 与真实库分裂
+      categories.value = previous
+      throw err
+    }
   }
 
   async function reorder(newList) {
@@ -214,9 +280,8 @@ export const useCategoriesStore = defineStore('categories', () => {
   }
 
   // 启动回填：把孤立分类 id（bookmark.categoryId 指向但 cats.byId 里没有的 id）
-  // 创建成占位节点，确保 imported 树能渲染出来。
-  // 输入：bookmark 列表（避免 store 互相依赖）
-  // 返回：本次新增的占位节点 id 集合（用于可能的去重/合并）
+  // 仅在内存中创建临时占位节点，保证 imported 树可渲染。
+  // 绝不写回 SQLite：环境切换的瞬时旧数据绝不能沉淀成「导入-cat-xxx」幽灵分类。
   function backfillOrphans(bookmarkList) {
     const known = new Set(categories.value.map((c) => c.id))
     const ids = new Set()
@@ -227,7 +292,6 @@ export const useCategoriesStore = defineStore('categories', () => {
     if (ids.size === 0) return []
     const created = []
     for (const id of ids) {
-      // 占位节点：使用 id 作为 name 片段，便于在 UI 看到原始 id 便于诊断
       const maxOrder = categories.value.reduce((m, c) => Math.max(m, c.order ?? 0), -1)
       const placeholder = {
         id,
@@ -245,12 +309,8 @@ export const useCategoriesStore = defineStore('categories', () => {
       known.add(id)
       created.push(placeholder)
     }
-    // 异步持久化（不阻塞 UI）
-    if (created.length > 0) {
-      save(categories.value).catch(() => {})
-    }
     return created
   }
 
-  return { categories, sorted, tree, byId, manualTree, importedTree, manualList, importedList, loaded, load, save, add, update, remove, reorder, descendantIds, descendantIdsUnion, isAncestor, ensureByPath, backfillOrphans }
+  return { categories, sorted, tree, byId, loaded, load, save, add, update, remove, reorder, descendantIds, descendantIdsUnion, isAncestor, ensureByPath, backfillOrphans }
 })

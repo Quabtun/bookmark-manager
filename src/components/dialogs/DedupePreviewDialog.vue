@@ -1,5 +1,5 @@
 <template>
-  <div class="w-full max-w-2xl glass rounded-lg shadow-glass p-5 max-h-[80vh] flex flex-col">
+  <div class="w-full max-w-2xl glass rounded-lg shadow-glass p-5 max-h-[80vh] flex flex-col" style="min-width: min(640px, 92vw)">
     <div class="flex items-center justify-between mb-4 shrink-0">
       <h3 class="text-sm font-semibold">去重预览</h3>
       <button class="icon-button" title="关闭" @click="emit('cancel')">✕</button>
@@ -11,7 +11,7 @@
 
     <div class="flex-1 overflow-y-auto space-y-3 mb-4 min-h-0">
       <div v-for="g in duplicates" :key="g.key" class="win-section p-3">
-        <div class="text-[11px] text-[var(--text-tertiary)] mb-2 truncate font-mono" :title="g.key">{{ g.key }}</div>
+        <div class="text-[12px] text-[var(--text-tertiary)] mb-2 truncate font-mono" :title="g.key">{{ g.key }}</div>
         <div class="text-xs mb-1 flex items-center gap-1">
           <span class="chip-ok shrink-0">保留</span>
           <span class="truncate font-medium">{{ g.keep.title || g.keep.url }}</span>

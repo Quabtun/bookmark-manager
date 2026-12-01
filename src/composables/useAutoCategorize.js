@@ -25,10 +25,15 @@ export function useAutoCategorize() {
     running.value = true
     try {
       const result = await bm.applyAutoClassify({ protectManual: true })
-      if (result && Array.isArray(result)) {
-        window.$toast('自动分类完成（已自动保存快照）', 'success')
-        await bm.load()
-      }
+      // 失败时 store 已提示并返回 null，绝不能再弹成功 Toast
+      if (!result) return
+      const classified = Number(result.classified) || 0
+      const skipped = Number(result.skipped) || 0
+      window.$toast(
+        `本次自动归类 ${classified} 条书签（跳过手动保护 ${skipped} 条，已自动保存快照）`,
+        classified > 0 ? 'success' : 'info'
+      )
+      await bm.reload()
     } catch (e) {
       window.$toast('自动分类异常: ' + (e.message || e), 'error')
       console.error('[autoClassify] 异常:', e)

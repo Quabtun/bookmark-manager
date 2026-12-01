@@ -1,140 +1,211 @@
-//! Tauri 2 宿主：管理 Node 侧车进程，并把前端 window.api.invoke 转发给它。
+//! 纯血 Tauri v2 宿主。
 //!
-//! 架构（分阶段迁移的阶段一 + 阶段二地基）：
-//!   前端 Vue  ──invoke("bm_ipc"/"bm_call")──▶  Rust  ──TCP 回环 JSON──▶  Node 侧车（原 Electron 主进程逻辑）
-//!   前端 Vue  ◀────────emit("bm:event")─────  Rust  ◀──TCP 回环 JSON───  Node 侧车
+//! 架构：
+//!   前端 Vue ──invoke("bm_call"/强类型命令)──▶ Rust 通道路由 ──▶ SQLite(WAL)
 //!
-//! 阶段二新增：Rust 侧 `Store`（单一写入者 + 内存缓存）与双向 RPC。
-//! 前端代码零改动：window.api.invoke / window.api.on 由 src/utils/tauriApi.js 提供，
-//! 与 Electron preload 暴露的接口完全一致。
-//!
-//! 传输层选择 TCP 回环而非匿名管道：后者在部分 Windows 环境下会因管道实例
-//! 上限而创建失败（os error 231，「所有的管道范例都在使用中」）。
+//! 与旧版的关键差异：
+//! - **没有 Node 侧车**，没有 TCP 回环握手，启动不再等待子进程；
+//! - **没有 JSON 全量序列化**，持久化统一走 SQLite 事务；
+//! - 冷启动只做「打开数据库 + 建 schema」两件本地事，无网络、无 sleep。
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
 
-mod bridge;
-mod cmds;
-#[cfg(test)]
-mod qa_e2e;
-// T05-c 端到端：默认开关翻到 all 后的全通道对照、真实数据副本无损往返、
-// all/none 终态等价、以及 none 回滚通道可用性。用 --ignored 跑（需真实 Node 宿主）。
-#[cfg(test)]
-mod qa_t05c;
-// T06（批 2）验收：导入/快照恢复复合写通道的语义、分叉根治（原 T05-b tripwire
-// 的判据反转转正）、none 回退路径。
-#[cfg(test)]
-mod qa_batch2;
-mod jsonio;
-mod models;
+mod db;
+mod diagnose;
+mod environments;
+mod events;
+mod hash;
+mod inspect;
+mod jobs;
+mod netcore;
 mod paths;
-mod store;
+mod pinyin;
+mod preview;
+mod service;
+mod state;
+mod threat;
+mod util;
 
-use bridge::Bridge;
-use models::DomainFlags;
-use store::Store;
+use state::AppState;
 
-/// 侧车反向调用宿主能力的回执（dialog 结果等）
-#[tauri::command]
-fn bm_host_result(
-    id: u64,
-    result: Option<Value>,
-    error: Option<String>,
-    bridge: State<'_, Bridge>,
-) -> Result<(), String> {
-    if let Some(tx) = bridge.host.lock().unwrap().remove(&id) {
-        let outcome = match error {
-            Some(e) => Err(e),
-            None => Ok(result.unwrap_or(Value::Null)),
-        };
-        let _ = tx.send(outcome);
+/// 托盘「退出」时置位，避免关闭事件把退出流程又拦成隐藏。
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// 显示并聚焦主窗口（托盘双击 / 再次启动 exe 时复用已渲染好的 WebView）。
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
     }
-    Ok(())
 }
 
-/// 统一入口：先查 Rust 原生分发表，未命中则转发侧车。
-///
-/// 契约恒定 —— 前端永远只调这一个命令，Rust 内部查表决定「本地执行 / 转发侧车」，
-/// 因此后续每一批迁移都只改 `cmds::dispatch`，前端一行都不用动。
+/// 统一通道入口：前端 `window.api.invoke(channel, ...args)` 的落点。
 #[tauri::command]
 async fn bm_call(
     channel: String,
     args: Option<Vec<Value>>,
-    bridge: State<'_, Bridge>,
+    state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let args = args.unwrap_or_default();
-    if let Some(outcome) = cmds::dispatch(&bridge.app, &bridge, &bridge.store, &channel, &args) {
-        return outcome;
-    }
-    bridge.call_sidecar(&channel, args).await
+    service::dispatch(&state, &channel, &args.unwrap_or_default()).await
 }
 
-/// 转发任意 IPC 通道到侧车 —— 前端 window.api.invoke 的落点（保留用于诊断与兜底回滚）
+/// 分页读取书签（首屏首选接口）。
 #[tauri::command]
-async fn bm_ipc(
-    channel: String,
-    args: Option<Vec<Value>>,
-    bridge: State<'_, Bridge>,
+async fn get_bookmarks_paged(
+    params: Option<Value>,
+    state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    bridge.call_sidecar(&channel, args.unwrap_or_default()).await
+    let db = state.db()?;
+    db::bookmarks::list_paged(&db, &params.unwrap_or_else(|| json!({})))
 }
 
-/// 诊断：侧车状态、通道清单与数据层状态
+/// FTS5 全文检索（中文子串 + 拼音首字母）。
 #[tauri::command]
-fn bm_status(bridge: State<'_, Bridge>) -> Value {
-    let store = &bridge.store;
-    json!({
-        "channels": bridge.channel_list(),
-        "pending": bridge.pending(),
-        "rustDomains": store.flags().list(),
-        "ownedKinds": store.flags().list(),
-        "dataDir": store.data_dir().to_string_lossy(),
-        "defaultDataDir": store.default_dir().to_string_lossy()
-    })
+async fn query_fts(
+    query: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let db = state.db()?;
+    db::bookmarks::query_fts(
+        &db,
+        &json!({ "query": query, "limit": limit.unwrap_or(60), "offset": offset.unwrap_or(0) }),
+    )
 }
 
-// ---------------------------------------------------------------------------
+/// 首屏书签真正进入 DOM 的时刻（导航开始后的毫秒数）。
+#[tauri::command]
+async fn boot_render(
+    render_ms: f64,
+    count: i64,
+    bootstrapped: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    Ok(state.record_render(render_ms, count, bootstrapped.unwrap_or(false)))
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let boot = Instant::now();
+    let boot_epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let app = tauri::Builder::default()
+        // 单实例必须最先注册：再次双击 exe 只唤起已有窗口，不再冷启 WebView2
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            bm_ipc,
             bm_call,
-            bm_host_result,
-            bm_status
+            get_bookmarks_paged,
+            query_fts,
+            boot_render
         ])
-        .setup(|app| {
-            // INV-4：域开关是唯一来源。Rust 读取后把**同一个值**（外加解析后的清单）
-            // 通过 Command::env() 传给侧车，双方不可能出现「Rust 接管了但 Node 还在写」。
-            let flags = Arc::new(DomainFlags::from_env());
-            eprintln!(
-                "[tauri] BM_RUST_DOMAINS={} → 接管域 [{}]",
-                flags.raw(),
-                flags.spec()
-            );
-            let store = Arc::new(Store::new(flags.as_ref().clone())?);
-            eprintln!(
-                "[tauri] 数据目录: {}（默认 {}）",
-                store.data_dir().display(),
-                store.default_dir().display()
-            );
-            start_bridge_with(app.handle().clone(), store, flags)?;
+        .setup(move |app| {
+            let setup_start = boot.elapsed().as_millis() as i64;
+            let handle = app.handle().clone();
+            match AppState::new(handle, boot_epoch_ms) {
+                Ok(state) => {
+                    // 注入备份重启回调后再启动一次，保持开机自动备份行为
+                    state.set_backup_hook(crate::service::backup::restart_if_enabled);
+                    crate::service::backup::restart_if_enabled(&state);
+                    state.mark_phase(0, setup_start);
+                    state.mark_phase(1, boot.elapsed().as_millis() as i64);
+                    // 只打印一个数字：冷启动核心耗时（目录解析 + SQLite 打开 + 迁移检查）
+                    eprintln!(
+                        "[boot] 数据层就绪 {:?}，库文件 {}",
+                        boot.elapsed(),
+                        state
+                            .db()
+                            .map(|db| db.path().to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    );
+                    app.manage(state);
+                }
+                Err(err) => {
+                    eprintln!("[boot] 数据层初始化失败: {err}");
+                    return Err(err.into());
+                }
+            }
+
+            // 托盘常驻：关闭窗口只是隐藏，WebView 与 60 条首屏保持热态；
+            // 之后双击 exe 或托盘图标都能做到 <250ms 秒开。
+            // 托盘创建失败时不能拦截关闭，否则用户无法退出应用。
+            let tray_ready = (|| -> tauri::Result<bool> {
+                let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "退出 BookmarkPro", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+                let mut tray = TrayIconBuilder::with_id("main")
+                    .tooltip("BookmarkPro · 双击恢复窗口")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => show_main_window(app),
+                        "quit" => {
+                            QUITTING.store(true, Ordering::SeqCst);
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main_window(tray.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                tray.build(app)?;
+                Ok(true)
+            })()
+            .unwrap_or_else(|err| {
+                eprintln!("[tray] 创建托盘失败，关闭窗口将直接退出: {err}");
+                false
+            });
+
+            if tray_ready {
+                if let Some(window) = app.get_webview_window("main") {
+                    let win = window.clone();
+                    window.on_window_event(move |event| {
+                        if let WindowEvent::CloseRequested { api, .. } = event {
+                            if QUITTING.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            api.prevent_close();
+                            let _ = win.hide();
+                        }
+                    });
+                }
+            }
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
-}
 
-/// 启动桥（封装到独立函数，便于 setup 的 `?` 错误传播）。
-fn start_bridge_with(
-    app: AppHandle,
-    store: Arc<Store>,
-    flags: Arc<DomainFlags>,
-) -> Result<(), String> {
-    bridge::start_bridge(app, store, flags)
+    if let Some(state) = app.try_state::<AppState>() {
+        state.mark_phase(2, boot.elapsed().as_millis() as i64);
+    }
+
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = handle.try_state::<AppState>() {
+                state.stop_backup();
+            }
+        }
+    });
 }

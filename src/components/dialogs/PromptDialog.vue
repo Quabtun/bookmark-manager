@@ -6,10 +6,12 @@
       ref="inputRef"
       v-model="value"
       class="input text-sm"
+      :type="type || 'text'"
       :placeholder="placeholder || ''"
       @keydown.enter.prevent="submit"
       @keydown.esc.prevent="cancel"
     />
+    <div v-if="hint" class="text-[12px] text-[var(--text-tertiary)] mt-1">{{ hint }}</div>
     <div class="flex justify-end gap-2 mt-4">
       <button class="btn-ghost text-xs" @click="cancel">{{ cancelText || '取消' }}</button>
       <button class="btn-accent text-xs" :disabled="!value.trim()" @click="submit">{{ confirmText || '确定' }}</button>
@@ -26,7 +28,9 @@ const props = defineProps({
   placeholder: { type: String, default: '' },
   defaultValue: { type: String, default: '' },
   confirmText: { type: String, default: '确定' },
-  cancelText: { type: String, default: '取消' }
+  cancelText: { type: String, default: '取消' },
+  type: { type: String, default: 'text' },
+  hint: { type: String, default: '' }
 })
 const emit = defineEmits(['submit', 'cancel'])
 

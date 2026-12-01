@@ -12,12 +12,12 @@
         <span class="text-xs text-[var(--text-tertiary)] shrink-0">{{ t.count }} 个书签</span>
         <input
           v-if="renaming === t.tag"
-          ref="renameInputRef"
+          :ref="setRenameInput"
           v-model="newName"
           class="input w-28 text-xs"
           placeholder="新标签名"
           @keydown.enter.prevent="renameTag(t.tag)"
-          @keydown.esc.prevent="renaming = ''"
+          @keydown.esc.prevent.stop="renaming = ''"
         />
         <template v-else>
           <button class="text-xs text-[var(--text-secondary)] hover:text-[var(--accent-500)] transition shrink-0" @click="startRename(t.tag)">
@@ -26,7 +26,7 @@
           <button class="text-xs text-[var(--text-secondary)] hover:text-[var(--accent-500)] transition shrink-0" @click="mergeTag(t.tag)">
             合并到…
           </button>
-          <button class="text-xs menu-item-danger transition shrink-0" @click="deleteTag(t.tag)">删除</button>
+          <button class="text-xs menu-item-danger transition shrink-0 px-2 py-1 rounded-md" @click="deleteTag(t.tag)">删除</button>
         </template>
       </div>
       <div v-if="tags.length === 0" class="text-center py-8 text-xs text-[var(--text-tertiary)]">暂无标签</div>
@@ -52,10 +52,21 @@ const renaming = ref('')
 const newName = ref('')
 const renameInputRef = ref(null)
 
+/** v-for 内的函数 ref：只保留当前渲染的重命名输入框，避免数组导致 focus 失效 */
+function setRenameInput(el) {
+  if (el) renameInputRef.value = el
+}
+
 function startRename(tag) {
   renaming.value = tag
   newName.value = tag
-  nextTick(() => renameInputRef.value?.focus())
+  nextTick(() => {
+    const input = Array.isArray(renameInputRef.value)
+      ? renameInputRef.value.find(Boolean)
+      : renameInputRef.value
+    input?.focus?.()
+    input?.select?.()
+  })
 }
 
 async function renameTag(oldTag) {

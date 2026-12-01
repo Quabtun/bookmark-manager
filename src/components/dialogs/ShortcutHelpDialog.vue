@@ -8,7 +8,7 @@
     <div class="flex-1 overflow-y-auto min-h-0">
       <div class="win-section divide-y divide-[var(--stroke-subtle)]">
         <div v-for="row in items" :key="row.keys" class="flex items-center gap-3 px-3 py-2">
-          <kbd class="text-[11px] px-2 py-0.5 rounded-[var(--radius-control)] bg-[var(--surface-hover)] text-[var(--text-secondary)] shrink-0">
+          <kbd class="text-[12px] px-2 py-0.5 rounded-[var(--radius-control)] bg-[var(--surface-hover)] text-[var(--text-secondary)] shrink-0">
             {{ row.keys }}
           </kbd>
           <span class="text-xs text-[var(--text-primary)] truncate">{{ row.label }}</span>

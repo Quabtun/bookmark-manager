@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "书签管理器默认能力：IPC 转发、事件、文件对话框",
+  "description": "书签管理器默认能力：核心 IPC、事件、文件对话框",
   "windows": ["main"],
   "permissions": [
     "core:default",

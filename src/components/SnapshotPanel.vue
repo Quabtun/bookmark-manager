@@ -1,12 +1,12 @@
 <template>
   <teleport to="body">
-    <transition name="fade">
+    <transition name="wb-modal" appear>
       <div
         v-if="modelValue"
-        class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm"
+        class="fixed inset-0 z-[var(--z-overlay)] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm"
         @click.self="close"
       >
-        <div class="w-full max-w-lg glass rounded-lg shadow-glass p-5 animate-pop">
+        <div class="wb-modal__dialog w-full max-w-lg glass rounded-lg shadow-glass p-5">
           <div class="flex items-center justify-between mb-4">
             <div>
               <h3 class="text-lg font-semibold">分类快照</h3>
@@ -55,10 +55,12 @@
 <script setup>
 import { ref, watch, onMounted } from 'vue'
 import { useBookmarksStore } from '../stores/bookmarks.js'
+import { useConfirm } from '../composables/useConfirm.js'
 
 const props = defineProps({ modelValue: Boolean })
 const emit = defineEmits(['update:modelValue'])
 const bm = useBookmarksStore()
+const confirmAction = useConfirm()
 
 const list = ref([])
 const snapName = ref('')
@@ -120,31 +122,35 @@ async function createManual() {
   }
 }
 
-async function doRestore(s) {
-  if (!confirm(
-    `从快照「${s.name}」恢复分类？\n当前所有书签分类将被覆盖。\n\n继续？`
-  )) return
-  try {
-    const r = await bm.restoreSnapshot(s.id)
-    window.$toast && window.$toast(`已恢复 ${r} 个书签的分类`, 'success')
-    await loadList()
-    close()
-  } catch (e) {
-    window.$toast && window.$toast('恢复失败: ' + (e.message || e), 'error')
-    console.error('[SnapshotPanel] 恢复快照失败:', e)
-  }
+function doRestore(s) {
+  confirmAction(
+    `从快照「${s.name}」恢复分类？\n当前所有书签分类将被覆盖。\n\n继续？`,
+    async () => {
+      try {
+        const r = await bm.restoreSnapshot(s.id)
+        window.$toast && window.$toast(`已恢复 ${r} 个书签的分类`, 'success')
+        await loadList()
+        close()
+      } catch (e) {
+        window.$toast && window.$toast('恢复失败: ' + (e.message || e), 'error')
+        console.error('[SnapshotPanel] 恢复快照失败:', e)
+      }
+    },
+    { title: '恢复快照', confirmText: '恢复' }
+  )
 }
 
-async function doDelete(s) {
-  if (!confirm(`删除快照「${s.name}」？\n此操作不可恢复！`)) return
-  try {
-    await window.api.invoke('snap:delete', s.id)
-    window.$toast && window.$toast('已删除快照', 'info')
-    await loadList()
-  } catch (e) {
-    window.$toast && window.$toast('删除失败: ' + (e.message || e), 'error')
-    console.error('[SnapshotPanel] 删除快照失败:', e)
-  }
+function doDelete(s) {
+  confirmAction(`删除快照「${s.name}」？\n此操作不可恢复！`, async () => {
+    try {
+      await window.api.invoke('snap:delete', s.id)
+      window.$toast && window.$toast('已删除快照', 'info')
+      await loadList()
+    } catch (e) {
+      window.$toast && window.$toast('删除失败: ' + (e.message || e), 'error')
+      console.error('[SnapshotPanel] 删除快照失败:', e)
+    }
+  }, { title: '删除快照', confirmText: '删除' })
 }
 
 function formatTime(t) {
@@ -153,14 +159,3 @@ function formatTime(t) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 </script>
-
-<style scoped>
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.2s;
-}
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
-}
-</style>

@@ -2,8 +2,7 @@ node_modules/
 dist/
 dist-electron/
 # Tauri 构建产物（6.5G）与打包后端（84M，含 node.exe）。
-# 两者都能由 `scripts/prepare-tauri.mjs` + `cargo build` 重新生成：
-# tauri.conf.json 的 beforeBuildCommand 会先跑 prepare 再构建，忽略它们不影响任何构建。
+# 两者都能由 `cargo build` 重新生成，忽略它们不影响任何构建。
 # 曾因缺失这两条，一次 `git add src-tauri` 就会把 6.5GB 塞进版本库。
 src-tauri/target/
 src-tauri/resources/
@@ -27,3 +26,15 @@ release6/
 
 # Vite / Vitest 加载配置时产生的临时文件
 *.timestamp-*.mjs
+
+# 本地知识图谱缓存（graphify 生成，不参与构建）
+graphify-out/
+
+# 本地数据库 / 备份 / IDE 缓存：绝不能进版本库
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.bak
+.workbuddy/
+.cursor/

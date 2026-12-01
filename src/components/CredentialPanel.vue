@@ -1,8 +1,8 @@
 <template>
   <teleport to="body">
-    <transition name="fade">
-      <div v-if="modelValue" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="close">
-        <div class="w-full max-w-2xl glass rounded-lg shadow-glass p-5 animate-slide-up max-h-[85vh] flex flex-col">
+    <transition name="wb-modal" appear>
+      <div v-if="modelValue" class="fixed inset-0 z-[var(--z-overlay)] flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm" @click.self="close">
+        <div class="wb-modal__dialog w-full max-w-2xl glass rounded-lg shadow-glass p-5 max-h-[85vh] flex flex-col">
           <div class="flex items-center justify-between mb-4">
             <div>
               <h3 class="text-lg font-semibold">🔐 账号密码</h3>
@@ -14,15 +14,16 @@
           <!-- 新增 -->
           <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-700/40 mb-3">
             <div class="grid grid-cols-12 gap-2">
-              <div class="col-span-4 relative">
+              <div ref="domainBoxEl" class="col-span-4 relative">
                 <div class="flex items-center input text-sm gap-1 p-0 overflow-hidden" @click="showDomainSuggestions = true">
                   <input v-model="form.host" @focus="showDomainSuggestions = true" @input="domainSearch = form.host"
+                         @blur="showDomainSuggestions = false"
                          class="flex-1 bg-transparent outline-none px-3 py-2 text-sm" placeholder="搜索或输入域名…" />
                   <button v-if="form.host" @click.stop="form.host = ''; domainSearch = ''" class="px-2 text-slate-400 hover:text-red-400">×</button>
                 </div>
                 <div v-if="showDomainSuggestions && filteredDomains.length" 
                      class="absolute left-0 right-0 top-full mt-1 bg-white dark:bg-slate-700 rounded-lg shadow-lg border border-slate-200 dark:border-slate-600 z-20 max-h-48 overflow-y-auto">
-                  <div class="text-[10px] text-slate-400 px-3 py-1 sticky top-0 bg-white dark:bg-slate-700 border-b border-slate-100 dark:border-slate-600">
+                  <div class="text-[12px] text-slate-400 px-3 py-1 sticky top-0 bg-white dark:bg-slate-700 border-b border-slate-100 dark:border-slate-600">
                     {{ form.host ? '匹配域名' : '已有书签域名' }} ({{ filteredDomains.length }})
                   </div>
                   <button v-for="d in filteredDomains" :key="d"
@@ -30,7 +31,7 @@
                           @contextmenu.prevent="copyDomain(d, $event)"
                           class="w-full text-left px-3 py-1.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-600 flex items-center justify-between group">
                     <span class="font-mono text-xs truncate">{{ d }}</span>
-                    <span class="text-[10px] text-slate-300 opacity-0 group-hover:opacity-100">右键复制</span>
+                    <span class="text-[12px] text-slate-300 opacity-0 group-hover:opacity-100">右键复制</span>
                   </button>
                 </div>
               </div>
@@ -49,7 +50,7 @@
                    @contextmenu.prevent="copyDomain(host)">
                 <span class="text-sm">🌐</span>
                 <span class="text-sm font-semibold font-mono text-slate-700 dark:text-slate-200 truncate">{{ host }}</span>
-                <span class="chip text-[10px] ml-auto">{{ creds.length }} 组</span>
+                <span class="chip text-[12px] ml-auto">{{ creds.length }} 组</span>
               </div>
               <div v-for="c in creds" :key="c.id" class="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-white/60 dark:bg-slate-700/60 mb-1">
                 <!-- 编辑态：密码留空表示不修改 -->
@@ -77,18 +78,30 @@
 </template>
 
 <script setup>
-import { ref, watch, computed } from 'vue'
+import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
 import { useBookmarksStore } from '../stores/bookmarks.js'
+import { useConfirm } from '../composables/useConfirm.js'
 
 const props = defineProps({ modelValue: Boolean })
 const emit = defineEmits(['update:modelValue'])
 
 const bm = useBookmarksStore()
+const confirmAction = useConfirm()
 const list = ref({})
 const form = ref({ host: '', username: '', password: '' })
 const showNew = ref(false)
 const revealed = ref({})
 const showDomainSuggestions = ref(false)
+const domainBoxEl = ref(null)
+
+/** 点击域名输入框包裹容器外部才关闭联想；失焦由输入框 blur 兜底 */
+function onDocumentPointer(event) {
+  if (!showDomainSuggestions.value) return
+  if (domainBoxEl.value && !domainBoxEl.value.contains(event.target)) showDomainSuggestions.value = false
+}
+
+onMounted(() => document.addEventListener('mousedown', onDocumentPointer))
+onUnmounted(() => document.removeEventListener('mousedown', onDocumentPointer))
 const domainSearch = ref('')
 
 const allDomains = computed(() => {
@@ -120,7 +133,7 @@ function copyDomain(d, event) {
 
 watch(() => props.modelValue, async (v) => {
   if (v) { await loadList(); revealed.value = {}; showDomainSuggestions.value = false }
-})
+}, { immediate: true })
 
 async function loadList() {
   list.value = await window.api.invoke('cred:list')
@@ -129,9 +142,10 @@ function close() { emit('update:modelValue', false) }
 
 async function addOne() {
   if (!form.value.host || !form.value.password) return window.$toast('请填写域名和密码', 'warn')
-  await window.api.invoke('cred:add', form.value.host.trim(), {
+  const r = await window.api.invoke('cred:add', form.value.host.trim(), {
     username: form.value.username, password: form.value.password, note: ''
   })
+  if (r?.error) return window.$toast('保存失败: ' + r.error, 'error')
   form.value = { host: '', username: '', password: '' }
   domainSearch.value = ''
   await loadList()
@@ -152,10 +166,11 @@ async function reveal(c) {
   revealed.value = { ...revealed.value, [c.id]: pwd }
 }
 
-async function del(host, id) {
-  if (!confirm('删除此凭证？')) return
-  await window.api.invoke('cred:delete', host, id)
-  await loadList()
+function del(host, id) {
+  confirmAction('删除此凭证？', async () => {
+    await window.api.invoke('cred:delete', host, id)
+    await loadList()
+  }, { title: '删除凭证', confirmText: '删除' })
 }
 
 // ---- 编辑（cred:update，后端实现但此前没有入口）----
@@ -186,7 +201,5 @@ async function saveEdit(host, id) {
 </script>
 
 <style scoped>
-.fade-enter-active, .fade-leave-active { transition: opacity 0.2s; }
-.fade-enter-from, .fade-leave-to { opacity: 0; }
 .select-all { user-select: all; }
 </style>

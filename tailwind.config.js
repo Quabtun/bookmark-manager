@@ -9,13 +9,13 @@ export default {
     extend: {
       colors: {
         brand: {
-          50: '#eef4ff', 100: '#dae6ff', 200: '#bcd2ff', 300: '#8eb4ff',
-          400: '#598bff', 500: '#3563ff', 600: '#1e42f5', 700: '#1730e1',
-          800: '#192ab6', 900: '#1a2b8f'
+          50: '#eef2ff', 100: '#e0e7ff', 200: '#c7d2fe', 300: '#a5b4fc',
+          400: '#818cf8', 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca',
+          800: '#3730a3', 900: '#312e81'
         }
       },
       fontFamily: {
-        sans: ['"Microsoft YaHei"', '"Segoe UI"', 'system-ui', 'sans-serif']
+        sans: ['"Inter"', '"Segoe UI Variable Text"', '"Segoe UI"', '"Microsoft YaHei UI"', '"Microsoft YaHei"', 'system-ui', 'sans-serif']
       },
       boxShadow: {
         card: '0 4px 24px -8px rgba(20, 30, 80, 0.18)',
