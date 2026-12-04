@@ -152,7 +152,7 @@ async fn updater_check(state: &AppState, silent: bool) -> Result<Value, String> 
     let current = env!("CARGO_PKG_VERSION");
     let client = state.http()?;
     let response = client
-        .get("https://api.github.com/repos/Quabtun/bookmark-manager-releases/releases/latest")
+        .get("https://api.github.com/repos/Quabtun/bookmark-manager/releases/latest")
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "bookmark-manager")
         .timeout(Duration::from_secs(10))
@@ -763,7 +763,7 @@ pub async fn dispatch(
         }
         "updater:openReleases" => {
             const DEFAULT_RELEASES_URL: &str =
-                "https://github.com/Quabtun/bookmark-manager-releases/releases";
+                "https://github.com/Quabtun/bookmark-manager/releases";
             let requested = arg(args, 0);
             let raw = requested
                 .as_str()
